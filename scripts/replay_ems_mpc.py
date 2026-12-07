@@ -142,7 +142,7 @@ def scenarios(thermal_cap):
     yield "dst-spring-forward", "2026-03-28T22:30:00+00:00", deepcopy(base)
 
 
-def measure(answer, duration, code, name):
+def measure(answer, duration, code, name, body):
     plan = answer.get("plan") or []
     row = {
         "case": name,
@@ -194,12 +194,51 @@ def measure(answer, duration, code, name):
         heat_short_starts=[
             i for i in starts(heat) if i > 0 and (i + 4 > len(heat) or not all(on[i : i + 4]))
         ],
-        appliances={f"load_{i}": starts(series(f"P_deferrable{i}")) for i in range(4)},
+        ev_on_steps=starts(series("P_deferrable0")),
+        sequences={},
     )
-    for key in ("P_batt_0", "P_batt_1", "SOC_opt_0", "SOC_opt_1", "P_deferrable4"):
+    for index in range(1, 4):
+        values = series(f"P_deferrable{index}")
+        elapsed = body["def_current_operating_timesteps"][index]
+        profile = body["nominal_power_of_deferrable_loads"][index][elapsed:]
+        first_power = next((i for i, value in enumerate(profile) if value > 0.01), None)
+        first_on = next(iter(starts(values)), None)
+        start = None if first_on is None or first_power is None else first_on - first_power
+        # A zero within a profile is part of the same sequence, not a second start.
+        expected = [0.0] * len(plan)
+        if start is not None and 0 <= start <= len(plan) - len(profile):
+            expected[start : start + len(profile)] = profile
+        row["sequences"][index] = {
+            "start": start,
+            "elapsed_before_horizon": elapsed,
+            "end": None if start is None else start + len(profile),
+            "deadline": min(body["end_timesteps_of_each_deferrable_load"][index], len(plan)),
+            "max_profile_error_w": max(
+                abs(observed - target) for observed, target in zip(values, expected, strict=True)
+            ),
+        }
+    row.update(
+        timestamps=series("timestamp"),
+        comfort_max_violation_c=max(
+            max(lo - t, t - hi, 0)
+            for t, lo, hi in zip(
+                series("predicted_temp_heater4"),
+                series("min_temp_heater4"),
+                series("max_temp_heater4"),
+                strict=True,
+            )
+        ),
+    )
+    for key in (
+        "P_batt_0",
+        "P_batt_1",
+        "SOC_opt_0",
+        "SOC_opt_1",
+        *(f"P_deferrable{i}" for i in range(5)),
+    ):
         row[key] = series(key)
     for key in plan[0]:
-        if "temperature" in key.lower() or "thermal" in key.lower() or "q_input" in key.lower():
+        if any(part in key for part in ("temp_", "heating_demand", "thermal", "q_input")):
             row[key] = series(key)
     return row
 
@@ -239,7 +278,7 @@ def main():
                 body["lp_solver_timeout"] = args.solver_timeout
                 try:
                     with _web(data) as client, _from_file(), time_machine.travel(now, tick=False):
-                        row = measure(*asyncio.run(request(client, body)), name)
+                        row = measure(*asyncio.run(request(client, body)), name, body)
                 except (KeyError, TypeError, ValueError) as error:
                     row = {"case": name, "measurement_error": str(error)}
                 print(json.dumps(row, allow_nan=False), flush=True)
