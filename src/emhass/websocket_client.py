@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import logging
 import ssl
 import time
@@ -9,6 +10,65 @@ import orjson
 import websockets
 
 logger = logging.getLogger(__name__)
+
+# websockets 15 and later connect through a proxy taken from the environment by default.
+# The token goes in the first message, so never route it through a proxy. The REST calls
+# (aiohttp) do not use environment proxies either.
+_NO_PROXY = {"proxy": None} if "proxy" in inspect.signature(websockets.connect).parameters else {}
+
+REDIRECTS_NOT_REFUSABLE = (
+    "The installed websockets library cannot refuse a redirect, so the WebSocket connection "
+    "is not opened: a redirect would carry the token to another host. Install websockets "
+    "16.0 or later."
+)
+
+REDIRECT_NOT_FOLLOWED = (
+    "Home Assistant's URL answered the WebSocket connection with a redirect, which is not "
+    "followed: it could carry the token to another host. Set hass_url to the URL Home "
+    "Assistant answers on directly."
+)
+
+
+def _without_redirects(connect):
+    """``connect`` with every redirect refused, or None when it cannot refuse one.
+
+    The token goes in the first message after the handshake, so following a redirect could
+    hand it to another host. websockets' client asks ``process_redirect`` whether to follow
+    one; its legacy client never asks, and follows redirects to other hosts.
+    """
+    if not callable(getattr(connect, "process_redirect", None)):
+        return None
+
+    class _ConnectWithoutRedirects(connect):
+        def process_redirect(self, exc):
+            # The 30x answer is raised as it is: never followed.
+            return exc
+
+    return _ConnectWithoutRedirects
+
+
+_ws_connect = _without_redirects(websockets.connect)
+
+# The largest message accepted from Home Assistant. retrieve_hass asks for one sensor's
+# 5-minute statistics at a time, 30 days per request: about 1.5 MB at about 175 bytes a
+# row (start, end, mean, min, max, last_reset, state, sum), so the limit is about five
+# times the largest reply it asks for. Parsing a message
+# takes up to about 27 times its size in memory (nested empty lists or objects; a real
+# statistics reply about 16 times), so one message costs at most about 220 MB here.
+MAX_MESSAGE_BYTES = 8 * 2**20
+# Frames buffered before reading pauses (websockets' default is 16, up to 16 messages of
+# MAX_MESSAGE_BYTES each waiting while one is parsed).
+MAX_QUEUED_FRAMES = 2
+# Seconds a request waits for its reply (the client's request_timeout)
+REQUEST_TIMEOUT = 30.0
+
+MESSAGE_TOO_BIG = (
+    f"Home Assistant sent a WebSocket message larger than {MAX_MESSAGE_BYTES // 2**20} MiB, "
+    "or a message in too many fragments, so EMHASS closed the connection."
+)
+
+# websockets' close code for a message over max_size (or in too many fragments)
+_CLOSE_MESSAGE_TOO_BIG = 1009
 
 
 class WebSocketError(Exception):
@@ -46,6 +106,7 @@ class AsyncWebSocketClient:
         self.ping_interval = ping_interval
         self.reconnect_delay = reconnect_delay
         self.max_reconnect_attempts = max_reconnect_attempts
+        self.request_timeout = REQUEST_TIMEOUT
 
         self._ws = None
         self._connected = False
@@ -62,8 +123,6 @@ class AsyncWebSocketClient:
         # For supervisor API, use the dedicated websocket endpoint
         if self.hass_url.startswith("http://supervisor/core/api"):
             return "ws://supervisor/core/websocket"
-        elif self.hass_url.startswith("https://supervisor/core/api"):
-            return "wss://supervisor/core/websocket"
         else:
             # Standard Home Assistant instance
             parsed = urlparse.urlparse(self.hass_url)
@@ -107,15 +166,32 @@ class AsyncWebSocketClient:
             self.logger.error("Reconnection timed out")
             raise ConnectionError("Reconnection timed out") from e
         except Exception as e:
-            self.logger.error(f"Reconnection failed: {e}")
+            self.logger.error(f"Reconnection failed: {type(e).__name__}")
             raise
 
     async def _connect(self):
         """Internal connect/authenticate and start background tasks."""
+        if _ws_connect is None:
+            self.logger.error(REDIRECTS_NOT_REFUSABLE)
+            raise ConnectionError(REDIRECTS_NOT_REFUSABLE)
         ssl_ctx = self._get_ssl_context()
-        self._ws = await websockets.connect(
-            self.websocket_url, ssl=ssl_ctx, ping_interval=None, max_size=None
-        )
+        try:
+            self._ws = await _ws_connect(
+                self.websocket_url,
+                ssl=ssl_ctx,
+                ping_interval=None,
+                max_size=MAX_MESSAGE_BYTES,
+                max_queue=MAX_QUEUED_FRAMES,
+                # No permessage-deflate: a message must cost its size on the wire, not a
+                # thousandth of it, to reach the size limit.
+                compression=None,
+                **_NO_PROXY,
+            )
+        except Exception as exc:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            if isinstance(status, int) and 300 <= status < 400:
+                self.logger.error(REDIRECT_NOT_FOLLOWED)
+            raise
         # Authenticate
         msg = await asyncio.wait_for(self._ws.recv(), timeout=5.0)
         data = orjson.loads(msg)
@@ -164,17 +240,18 @@ class AsyncWebSocketClient:
             while self.connected:
                 msg = await self._ws.recv()
                 data = orjson.loads(msg)
-                # route by id
-                mid = data.get("id")
-                if mid and mid in self._pending:
-                    fut = self._pending.pop(mid)
-                    if data.get("type") == "result" and not data.get("success", True):
-                        err = data.get("error", {})
-                        fut.set_exception(RequestError(err.get("code", ""), err.get("message", "")))
-                    else:
-                        fut.set_result(data.get("result", None))
+                # Not kept while the next message is read and parsed: only the reply
+                # handed to its request stays, so one parsed message is held at a time.
+                msg = None
+                self._route(data)
+                data = None
         except Exception as e:
-            self.logger.error(f"Receiver error: {e}")
+            sent = getattr(e, "sent", None)
+            if getattr(sent, "code", None) == _CLOSE_MESSAGE_TOO_BIG:
+                self.logger.error(MESSAGE_TOO_BIG)
+            else:
+                # The type only: a close reason or an error text can quote the server
+                self.logger.error(f"Receiver error: {type(e).__name__}")
             self._connected = False
             # Cancel pending futures
             for fut in self._pending.values():
@@ -182,17 +259,44 @@ class AsyncWebSocketClient:
                     fut.set_exception(ConnectionError("Connection lost"))
             self._pending.clear()
 
+    def _route(self, data: Any) -> None:
+        """Hand a message to the request it answers; anything else is dropped."""
+        if not isinstance(data, dict):
+            return
+        mid = data.get("id")
+        # Request ids are positive integers; any other id (a list, say) answers nothing
+        known = isinstance(mid, int) and not isinstance(mid, bool)
+        fut = self._pending.pop(mid, None) if known else None
+        # A request that timed out has no future left, or a cancelled one
+        if fut is None or fut.done():
+            return
+        if data.get("type") == "result" and not data.get("success", True):
+            err = data.get("error")
+            err = err if isinstance(err, dict) else {}
+            fut.set_exception(RequestError(err.get("code", ""), err.get("message", "")))
+        else:
+            fut.set_result(data.get("result", None))
+
     async def send(self, msg_type: str, **kwargs) -> Any:
-        """Send a command and await response."""
-        async with self._lock:
-            if not self.connected:
-                await self._reconnect_locked()
-            mid = self._next_id()
-            payload = {"id": mid, "type": msg_type, **kwargs}
-            fut = asyncio.get_event_loop().create_future()
-            self._pending[mid] = fut
-            await self._ws.send(orjson.dumps(payload).decode())
-        return await fut
+        """Send a command and await its response, for at most ``request_timeout`` seconds.
+
+        :raises TimeoutError: when no response came in time; a late one is dropped.
+        """
+        mid = None
+        try:
+            async with asyncio.timeout(self.request_timeout):
+                async with self._lock:
+                    if not self.connected:
+                        await self._reconnect_locked()
+                    mid = self._next_id()
+                    payload = {"id": mid, "type": msg_type, **kwargs}
+                    fut = asyncio.get_running_loop().create_future()
+                    self._pending[mid] = fut
+                    await self._ws.send(orjson.dumps(payload).decode())
+                return await fut
+        finally:
+            if mid is not None:
+                self._pending.pop(mid, None)
 
     # Convenience API methods:
     async def get_config(self) -> dict[str, Any]:

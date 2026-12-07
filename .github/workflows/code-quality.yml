@@ -13,28 +13,25 @@ jobs:
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
-      packages: write
-      attestations: write
-      id-token: write
     strategy:
       matrix:
         os: [ubuntu-latest]
     env:
       OS: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: ".python-version"
 
-      - uses: sourcery-ai/action@v1
+      - uses: sourcery-ai/action@438ce67e9f15fbeacb72257da23e2fffb1b6d354 # v1
         continue-on-error: true
         with:
           token: ${{ secrets.SOURCERY_TOKEN }}
@@ -53,7 +50,7 @@ jobs:
         run: uvx ruff format --check --diff
 
   scan-pr:
-    uses: "google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@v2.0.1"
+    uses: "google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@32d3cd482bdadfb38b186c0ad1b031902d55d932" # v2.7.1
     with:
       fail-on-vuln: false
       scan-args: |-

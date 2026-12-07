@@ -1,4 +1,4 @@
-"""/set-config writes config.json and params.pkl whole, and one save at a time.
+"""/set-config writes config.json and params.json whole, and one save at a time.
 
 It used to write config.json, then open params.pkl for writing (emptying it) before
 building the params that go in it. A failure in that build left a new config.json next
@@ -9,11 +9,12 @@ on scratch paths.
 
 import asyncio
 import errno
+import linecache
 import logging
 import os
 import pathlib
-import pickle
 import stat
+import sys
 from unittest.mock import patch
 
 import orjson
@@ -56,7 +57,7 @@ def web(tmp_path, monkeypatch):
         return asyncio.run(go())
 
     def files():
-        return conf["config_path"].read_bytes(), (tmp_path / "params.pkl").read_bytes()
+        return conf["config_path"].read_bytes(), (tmp_path / "params.json").read_bytes()
 
     assert post(SEED)[0] == 200
     return type(
@@ -66,13 +67,24 @@ def web(tmp_path, monkeypatch):
     )
 
 
-def _failing_on_call(n, real, failure):
-    """A build_params stand-in that runs the real one except on call ``n``."""
-    calls = {"n": 0}
+def _builds_params_pkl(frame) -> bool:
+    """True when ``frame`` is the save's call of build_params for params.json.
+
+    A save calls build_params three times: for the configuration saved now (to compare
+    the save with, as /get-config serves it), for the body, and for params.json. Which
+    call is which is told by its caller's line, not by its number.
+    """
+    return "saved_params = await build_params(" in linecache.getline(
+        frame.f_code.co_filename, frame.f_lineno
+    )
+
+
+def _failing_params_pkl_build(real, failure, failed):
+    """A build_params stand-in that runs the real one except for params.json."""
 
     async def build(*args, **kwargs):
-        calls["n"] += 1
-        if calls["n"] == n:
+        if _builds_params_pkl(sys._getframe(1)):
+            failed.append(True)
             if isinstance(failure, Exception):
                 raise failure
             return failure
@@ -84,7 +96,7 @@ def _failing_on_call(n, real, failure):
 def test_a_save_writes_both_files_and_they_agree(web):
     assert web.post(CHANGE)[0] == 200
     saved = orjson.loads(web.conf["config_path"].read_bytes())
-    _, params = pickle.loads((web.conf["data_path"] / "params.pkl").read_bytes())
+    params = orjson.loads((web.conf["data_path"] / "params.json").read_bytes())["params"]
     assert saved["battery_minimum_state_of_charge"] == 0.25
     assert params["plant_conf"]["battery_minimum_state_of_charge"] == 0.25
 
@@ -94,29 +106,33 @@ def test_a_save_writes_both_files_and_they_agree(web):
 )
 def test_a_failed_params_build_leaves_both_files_as_they_were(web, failure):
     before = web.files()
-    # The second build_params call in a save is the one for params.pkl.
-    with patch.object(web.ws, "build_params", _failing_on_call(2, web.ws.build_params, failure)):
+    failed = []
+    build = _failing_params_pkl_build(web.ws.build_params, failure, failed)
+    with patch.object(web.ws, "build_params", build):
         try:
             status, _ = web.post(CHANGE)
         except RuntimeError:
             status = 500
+    assert failed == [True]
     assert status == 500
     assert web.files() == before
 
 
 def test_params_pkl_keeps_its_old_content_while_a_save_builds_the_new_one(web):
-    pkl = web.conf["data_path"] / "params.pkl"
+    pkl = web.conf["data_path"] / "params.json"
     before = pkl.read_bytes()
     seen = []
     real = web.ws.build_params
 
     async def build(*args, **kwargs):
-        seen.append(pkl.read_bytes())
+        seen.append((_builds_params_pkl(sys._getframe(1)), pkl.read_bytes()))
         return await real(*args, **kwargs)
 
     with patch.object(web.ws, "build_params", build):
         assert web.post(CHANGE)[0] == 200
-    assert seen == [before, before]
+    # Every build, the one for params.json among them, sees its old content
+    assert [for_pkl for for_pkl, _ in seen].count(True) == 1
+    assert all(content == before for _, content in seen)
     assert pkl.read_bytes() != before
 
 
@@ -156,7 +172,8 @@ def test_a_config_that_cannot_be_written_leaves_both_files_as_they_were(web):
     if status == 500:
         assert any("64-bit" in e for e in errors), errors
     else:
-        assert status == 400 and "64 bits" in text
+        assert status == 400
+        assert "64 bits" in text
     assert written == []
     assert web.files() == before
 
@@ -231,7 +248,7 @@ def test_replace_file_waits_for_a_reader_to_close_the_file_on_windows(tmp_path):
 def test_replace_file_does_not_retry_a_permission_error_elsewhere(tmp_path):
     calls = []
 
-    def refuse(src, dst):
+    def refuse(src, dst, **dir_fds):  # also as replace_outside_private calls it
         calls.append(dst)
         raise PermissionError(errno.EACCES, "Permission denied")
 
@@ -291,3 +308,41 @@ def test_replace_file_still_replaces_when_owner_or_mode_cannot_be_copied(tmp_pat
     with patch.object(utils.os, call, refuse):
         asyncio.run(utils.replace_file(target, "new"))
     assert target.read_text() == "new"
+
+
+def _get_configuration(web):
+    async def go():
+        r = await web.ws.app.test_client().get("/configuration")
+        return r.status_code, await r.get_data(as_text=True)
+
+    return asyncio.run(go())
+
+
+def test_an_empty_save_is_refused_and_leaves_both_files_as_they_were(web):
+    before = web.files()
+    status, _ = web.post("")
+    assert status == 400
+    assert web.files() == before
+
+
+def test_the_configuration_page_embeds_the_packaged_list_template(web):
+    status, html = _get_configuration(web)
+    assert status == 200
+    assert '<template id="configuration-list-template">' in html
+    assert 'id="Deferrable Loads" class="section-card"' in html
+
+
+@pytest.mark.parametrize("failure", ["missing", "directory", "not_utf8"])
+def test_an_unreadable_packaged_template_still_renders_the_page_with_an_empty_template(
+    web, monkeypatch, tmp_path, failure
+):
+    path = tmp_path / "configuration_list.html"
+    if failure == "directory":
+        path.mkdir()
+    elif failure == "not_utf8":
+        path.write_bytes(b"\xff\xfe\x00<div>")
+    monkeypatch.setattr(web.ws, "_CONFIGURATION_LIST_PATH", path)
+    status, html = _get_configuration(web)
+    assert status == 200
+    assert '<template id="configuration-list-template"></template>' in html
+    assert "section-card" not in html.split("</template>")[0].split("<template", 1)[-1]
