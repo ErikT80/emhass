@@ -76,14 +76,14 @@
           "400": {
             "description": "Empty/invalid config"
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
           "409": {
             "description": "Another save is running; nothing was saved, retry"
           },
           "500": {
             "description": "Save failure"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "503": {
             "$ref": "#/components/responses/AuthUnavailable"
@@ -117,11 +117,11 @@
           "400": {
             "description": "YAML parse failure"
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
           "500": {
             "description": "Conversion failure"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "503": {
             "$ref": "#/components/responses/AuthUnavailable"
@@ -176,9 +176,6 @@
           "400": {
             "description": "Action failure"
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
           "429": {
             "description": "Only for the live optimization actions naive-mpc-optim, dayahead-optim and perfect-optim: another live optimization is already running. This request was rejected and not run (it is not queued and does not replace the running one); retry after the delay in Retry-After.",
             "headers": {
@@ -200,6 +197,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           }
         }
       }
@@ -483,9 +483,6 @@
               }
             }
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
           "413": {
             "description": "The body is over MAX_CONTENT_LENGTH (16 MB)",
             "content": {
@@ -515,6 +512,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "503": {
             "$ref": "#/components/responses/AuthUnavailable"
@@ -1201,7 +1201,7 @@
                 "type": "array",
                 "items": {
                   "type": "number",
-                  "default": 1
+                  "default": 1.0
                 }
               }
             ],
@@ -1218,7 +1218,7 @@
                 "type": "array",
                 "items": {
                   "type": "number",
-                  "default": 1
+                  "default": 1.0
                 }
               }
             ],
@@ -1261,7 +1261,7 @@
                 "type": "array",
                 "items": {
                   "type": "number",
-                  "default": 0
+                  "default": 0.0
                 }
               }
             ],
@@ -1337,7 +1337,7 @@
           },
           "cop_hx_approach": {
             "type": "number",
-            "default": 5,
+            "default": 5.0,
             "title": "COP heat-exchanger approach",
             "x-unit": "degC",
             "description": "Temperature difference (degC) between a thermal store and the heat pump's working fluid used when evaluating the temperature-dependent COP: the condenser runs at store temperature plus this approach (heating), the evaporator at store temperature minus it (cooling). Used by the COP consistency check and the DP refinement. Defaults to 5. (unit: degC)"
@@ -1416,7 +1416,7 @@
                 "type": "array",
                 "items": {
                   "type": "number",
-                  "default": 0
+                  "default": 0.0
                 }
               }
             ],
@@ -1461,7 +1461,7 @@
           },
           "weather_forecast_pv_quantile_bias": {
             "type": "number",
-            "default": 0,
+            "default": 0.0,
             "title": "PV forecast conservative bias",
             "description": "Blend factor that biases a central P50 PV forecast toward its conservative P10 (low) companion. 0 (default) uses P50, preserving existing behaviour. 1 uses P10. Intermediate values blend linearly: estimate = bias*P10 + (1-bias)*P50. With weather_forecast_method set to solcast, EMHASS uses Solcast pv_estimate/pv_estimate10. For caller-supplied forecasts, the same blend applies when pv_power_forecast_p10 is supplied alongside pv_power_forecast; without that companion the existing P50-only path is unchanged. Defaults to 0."
           },
@@ -1589,7 +1589,7 @@
             "type": "array",
             "items": {
               "type": "number",
-              "default": 3000
+              "default": 3000.0
             },
             "title": "Deferrable load nominal power",
             "x-unit": "W",
@@ -1599,7 +1599,7 @@
             "type": "array",
             "items": {
               "type": "number",
-              "default": 0
+              "default": 0.0
             },
             "title": "Deferrable load minimum power",
             "x-unit": "W",
@@ -1662,7 +1662,7 @@
             "type": "array",
             "items": {
               "type": "number",
-              "default": 0
+              "default": 0.0
             },
             "title": "Set deferrable startup penalty",
             "description": "For penalty P, each time the deferrable load turns on will incur an additional cost of nominal_power (kW) * cost_of_electricity * time step at that time"
@@ -1671,7 +1671,7 @@
             "type": "array",
             "items": {
               "type": "number",
-              "default": 0
+              "default": 0.0
             },
             "title": "Deferrable load max cost",
             "x-unit": "¤",
@@ -1775,6 +1775,12 @@
             "x-unit": "h",
             "description": "Maximum age in hours before the battery identification estimate is re-fitted from fresh Home Assistant history. If the saved result is older than this value, a new estimate is produced. Set to 0 to force re-fitting on every call. Defaults to 24 hours (1 day). (unit: h)"
           },
+          "set_battery_fleet_exclusive_direction": {
+            "type": "boolean",
+            "default": false,
+            "title": "Enforce one battery fleet direction per timestep",
+            "description": "When enabled with multiple active batteries, charging and discharging cannot occur in the same timestep. Any battery can remain idle, and the fleet can change direction between timesteps. Defaults to false."
+          },
           "set_nocharge_from_grid": {
             "type": "boolean",
             "default": false,
@@ -1822,7 +1828,7 @@
                 "type": "array",
                 "items": {
                   "type": "number",
-                  "default": 0
+                  "default": 0.0
                 }
               }
             ],
@@ -1839,7 +1845,7 @@
                 "type": "array",
                 "items": {
                   "type": "number",
-                  "default": 0
+                  "default": 0.0
                 }
               }
             ],
@@ -2010,7 +2016,7 @@
                 "type": "array",
                 "items": {
                   "type": "number",
-                  "default": 0
+                  "default": 0.0
                 }
               }
             ],
@@ -2054,7 +2060,7 @@
                 "type": "array",
                 "items": {
                   "type": "number",
-                  "default": 0
+                  "default": 0.0
                 }
               }
             ],
@@ -2088,7 +2094,7 @@
                 "type": "array",
                 "items": {
                   "type": "number",
-                  "default": 0
+                  "default": 0.0
                 }
               }
             ],
@@ -2097,7 +2103,7 @@
           },
           "battery_soc_final_reward_factor": {
             "type": "number",
-            "default": 0,
+            "default": 0.0,
             "title": "Battery SOC final reward factor",
             "x-unit": "fraction",
             "description": "If nonzero, a reward for each kWh in the battery at the end of the optimization window exceeding the specified soc_final is given equal to the load_cost at the end of the window multiplied by this factor. If this parameter is left at zero, missing the final SOC is penalized equally in both directions. (unit: fraction)"
@@ -2107,12 +2113,6 @@
             "default": false,
             "title": "Ignore PV feedback during curtailment",
             "description": "When set to true, prevents PV forecast from being updated with real PV data, avoiding flip-flop behavior during curtailment operations"
-          },
-          "set_battery_fleet_exclusive_direction": {
-            "type": "boolean",
-            "default": false,
-            "title": "Enforce one battery fleet direction per timestep",
-            "description": "When enabled with multiple active batteries, charging and discharging cannot occur in the same timestep. Any battery can remain idle, and the fleet can change direction between timesteps. Defaults to false."
           }
         }
       },
