@@ -151,6 +151,12 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "properties": {
+                  "set_battery_fleet_exclusive_direction": {
+                    "type": "boolean",
+                    "description": "Override battery fleet direction exclusivity for this optimization. Omit to use the configured value."
+                  }
+                },
                 "additionalProperties": true
               }
             }
@@ -445,6 +451,12 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "properties": {
+                  "set_battery_fleet_exclusive_direction": {
+                    "type": "boolean",
+                    "description": "Override battery fleet direction exclusivity for this optimization. Omit to use the configured value."
+                  }
+                },
                 "additionalProperties": true
               }
             }

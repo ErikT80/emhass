@@ -1,0 +1,98 @@
+name: Validate EMHASS 0.20.0 EMS candidate
+
+on:
+  pull_request:
+    branches:
+      - validation/emhass-v0.20.0-base
+  push:
+    branches:
+      - validation/emhass-v0.20.0-ems1
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: emhass-020-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  VERSION: v0.20.0-ems1
+
+jobs:
+  regression:
+    name: Native optimizer and security regressions
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      OS: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          enable-cache: true
+      - name: Install EMHASS and test dependencies
+        run: uv sync --python 3.12 --reinstall --upgrade --extra test
+      - name: Validate OpenAPI metadata
+        run: |
+          uv run --python 3.12 python scripts/generate_openapi.py
+          git diff --exit-code -- src/emhass/static/openapi.json
+      - name: Run EMS fork and state/security regressions
+        run: |
+          uv run --python 3.12 pytest -q \
+            tests/test_thermal_test_release.py \
+            tests/test_heat_topology_configured_loads.py \
+            tests/test_multi_battery_config.py \
+            tests/test_multi_battery_optimization.py \
+            tests/test_multi_inverter_optimization.py \
+            tests/test_optimization.py \
+            tests/test_utils.py \
+            tests/test_runtime_bounds.py \
+            tests/test_data_folder_files.py \
+            tests/test_data_folder_input_only.py \
+            tests/test_browser_guard.py \
+            tests/test_dry_run.py
+
+  docker:
+    name: Build and smoke-test candidate (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check candidate version
+        run: test "$(awk '$1 == "version:" {print $2}' emhass-thermal-test/config.yaml)" = "$VERSION"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          load: true
+          push: false
+          tags: emhass-ems-candidate:${{ matrix.arch }}
+          build-args: |
+            TARGETARCH=${{ matrix.arch }}
+            os_version=debian
+            BUILD_VERSION=${{ env.VERSION }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/ErikT80/emhass
+            org.opencontainers.image.revision=${{ github.sha }}
+      - name: Verify offline startup, authentication and private-state migration
+        run: bash .github/scripts/smoke_emhass_thermal_test.sh emhass-ems-candidate:${{ matrix.arch }}
+
+# Validation only: no registry credentials, package writes, release tags or
+# Supervisor deployments. Publishing a release requires a separate explicit
+# promotion after fork and EMS compatibility/replay validation.
