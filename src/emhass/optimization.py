@@ -4843,19 +4843,26 @@ class Optimization:
         D = self.vars["D"]  # Binary: 1=Import, 0=Export (shared - one grid connection)
         p_pv = self.param_pv_forecast
 
+        batt_conf = self._battery_conf_as_lists()
         if self.n_batt > 1 and self.optim_conf.get("set_battery_fleet_exclusive_direction") is True:
             if self.n_inv > 1 and any(spill is not None for spill in self.vars["p_pv_spill_inv"]):
                 # An idle battery on a spilling inverter needs E[k] = 0 even
                 # if another battery discharges. Gate fleet charging on each
                 # discharge binary without requiring their idle values to agree.
                 fleet_charge = -sum(p_sto_neg)
-                fleet_charge_max = sum(self.param_battery_charge_power_max)
+                fleet_charge_max = sum(
+                    limit / efficiency
+                    for limit, efficiency in zip(
+                        self.param_battery_charge_power_max,
+                        batt_conf["eff_chg"],
+                        strict=True,
+                    )
+                )
                 for direction in E:
                     constraints.append(fleet_charge <= fleet_charge_max * (1 - direction))
             else:
                 constraints.extend(direction == E[0] for direction in E[1:])
 
-        batt_conf = self._battery_conf_as_lists()
         cap_list = batt_conf["cap"]
         eff_dis_list = batt_conf["eff_dis"]
         eff_chg_list = batt_conf["eff_chg"]
@@ -9334,6 +9341,21 @@ class Optimization:
         # Opt-in coordinator backend (emhass.coordinator): the devices are planned as separate
         # participants. None means it cannot plan this configuration, so cvxpy runs below.
         backend = self.optim_conf.get("optimization_backend", "cvxpy")
+        if (
+            backend not in (None, "cvxpy")
+            and self.optim_conf.get("set_use_battery")
+            and self.n_batt > 1
+            and self.optim_conf.get("set_battery_fleet_exclusive_direction") is True
+        ):
+            raise utils.RuntimeParamError(
+                "set_battery_fleet_exclusive_direction requires optimization_backend cvxpy"
+            )
+        if backend not in (None, "cvxpy") and any(
+            self.optim_conf.get("heat_topology_minimum_on_loads", [])
+        ):
+            raise utils.RuntimeParamError(
+                "heat topology minimum_on_timesteps requires optimization_backend cvxpy"
+            )
         fallback_reason = None
         # The house's own load, for what heats it (thermal internal gains):
         # what remote solvers draw or supply is not heat in this house
@@ -10070,11 +10092,11 @@ class Optimization:
         # Update def_current_on_timesteps so the min-on remainder block (issue #952)
         # has the correct elapsed on-time when it runs in the per-load loop below.
         self._update_def_current_on_timesteps_params(num_deferrable_loads)
+        states = self.optim_conf.get("def_current_state", [])
+        elapsed = self.optim_conf.get("def_current_on_timesteps", [])
         for k, enabled in enumerate(self.optim_conf.get("heat_topology_minimum_on_loads", [])):
             if not enabled or k >= num_deferrable_loads:
                 continue
-            states = self.optim_conf.get("def_current_state", [])
-            elapsed = self.optim_conf.get("def_current_on_timesteps", [])
             if k >= len(states):
                 self.logger.warning(
                     "Heat topology load %d has minimum ON time but no current state; "

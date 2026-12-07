@@ -129,6 +129,8 @@ def build_config_component(param_defs: dict, config_defaults: dict) -> dict:
             props[key] = _input_to_schema(
                 param["input"], param, _has_scalar_default(config_defaults, key)
             )
+    if "heat_topology" in props:
+        props["heat_topology"]["properties"] = {"sources": _HEAT_TOPOLOGY_SOURCES}
     return {"type": "object", "properties": props}
 
 
@@ -171,6 +173,24 @@ _PLAN_SCHEMA = _REPO / "docs" / "api" / "v1" / "plan.schema.json"
 _DRY_RUN_SCHEMA = _REPO / "docs" / "api" / "v1" / "dry-run.schema.json"
 _HEALTHZ_SCHEMA = _REPO / "docs" / "api" / "healthz.schema.json"
 _OUT = _REPO / "src" / "emhass" / "static" / "openapi.json"
+
+_HEAT_TOPOLOGY_SOURCES = {
+    "type": "array",
+    "items": {
+        "type": "object",
+        "properties": {
+            "minimum_on_timesteps": {
+                "type": "integer",
+                "minimum": 0,
+                "description": (
+                    "Minimum consecutive ON timesteps for each flow from the source. "
+                    "Requires CVXPY when positive and uses the native minimum-on-time budget."
+                ),
+            }
+        },
+    },
+}
+
 
 _PARTICIPANT_API = (
     "https://github.com/davidusb-geek/emhass/blob/master/"
@@ -221,13 +241,14 @@ def build_spec(routes: set | None = None) -> dict:
     action_params = {
         "type": "object",
         "properties": {
+            "heat_topology": {"$ref": "#/components/schemas/Config/properties/heat_topology"},
             "set_battery_fleet_exclusive_direction": {
                 "type": "boolean",
                 "description": (
                     "Override battery fleet direction exclusivity for this optimization. "
                     "Omit to use the configured value."
                 ),
-            }
+            },
         },
         "additionalProperties": True,
     }

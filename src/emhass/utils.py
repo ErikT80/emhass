@@ -967,10 +967,14 @@ def compile_heat_topology(topology: dict) -> dict:
 
     for src in sources:
         value = src.get("minimum_on_timesteps", 0)
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            raise ValueError(
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or _bound_fault("def_minimum_on_time", value) is not None
+        ):
+            raise RuntimeParamError(
                 f"heat_topology.sources[{src['id']}].minimum_on_timesteps must be "
-                f"a non-negative integer, got {value!r}"
+                f"a non-negative integer no greater than {PARAM_BOUNDS['def_minimum_on_time'][2]}"
             )
         if value > 0:
             semi_cont = bool(src.get("treat_as_semi_cont", True))
@@ -1922,6 +1926,9 @@ def apply_compiled_topology(
         _extend_optim_conf_with_compiled_topology(optim_conf, compiled, logger)
         return
     for key, val in compiled.items():
+        if key == "def_minimum_on_time" and not any(compiled["heat_topology_minimum_on_loads"]):
+            # Preserve native minimum-on settings for topologies that omit this option.
+            continue
         if key not in optim_conf or optim_conf[key] in (None, [], {}):
             optim_conf[key] = val
         elif key in _TOPOLOGY_REPLACED_KEYS:
@@ -4542,9 +4549,8 @@ async def treat_runtimeparams(
 
                 if (
                     def_array_name == "def_minimum_on_time"
-                    and isinstance(heat_topology, dict)
-                    and heat_topology
                     and not extend_mode
+                    and any(optim_conf.get("heat_topology_minimum_on_loads", []))
                 ):
                     # Replacement mode owns the compiled loads, including this array.
                     continue

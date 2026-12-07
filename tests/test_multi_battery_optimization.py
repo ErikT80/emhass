@@ -188,6 +188,34 @@ def test_fleet_direction_can_switch_and_leave_a_battery_idle(batteries, hybrid, 
         assert result[f"SOC_opt_{k}"].iloc[-1] == pytest.approx(soc[k])
 
 
+def test_fleet_direction_refuses_coordinator_backend():
+    opt, df, pv, load = fleet_direction_scenario(2, True)
+    opt.optim_conf["optimization_backend"] = "dantzig_wolfe"
+    with pytest.raises(ValueError, match="requires optimization_backend cvxpy"):
+        opt.perform_naive_mpc_optim(df, pv, load, len(df))
+
+
+def test_fleet_direction_combines_with_directional_availability_and_soc_floor():
+    opt, df, pv, load = fleet_direction_scenario(2, True)
+    floor = [0.35] * len(df)
+    result = opt.perform_naive_mpc_optim(
+        df,
+        pv,
+        load,
+        len(df),
+        soc_init=[0.35, 0.6],
+        soc_final=[0.35, 0.6],
+        battery_availability=[None, [1] * 7 + [0]],
+        battery_discharge_availability=[[0] * len(df), None],
+        soc_floor=[floor, None],
+    )
+    assert opt.optim_status == "Optimal"
+    assert (result["P_batt_0"] <= 0.01).all()
+    assert (result["P_batt_1"] > 0.01).any()
+    assert result["P_batt_1"].iloc[-1] == pytest.approx(0, abs=0.01)
+    assert (result["SOC_opt_0"] >= 0.35 - 1e-6).all()
+
+
 def test_fleet_direction_conflict_remains_infeasible_in_fallback(caplog):
     # The first-step SoC target forces battery 0 to draw >4 kW. The grid
     # cap and 2 kW load force battery 1 to discharge in that same step.
