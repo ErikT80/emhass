@@ -19,7 +19,7 @@ Bij aanvang meldde `git ls-remote --heads --tags origin` acht branches en één 
 | `validation/emhass-v0.20.0-base` | `02717ec4` | Exact de officiële upstream-release. | Schone test- en vergelijkingsbasis voor de kandidaat en beide features. |
 | `validation/emhass-v0.20.0-ems1` | `8f3697d0` | Zeven commits met de bestaande kandidaatport, add-on en testworkflows. | Fast-forward bijgewerkt in [PR #1](https://github.com/ErikT80/emhass/pull/1). |
 
-`origin/master..f0df3b9e` bevat twaalf commits en 25 gewijzigde bestanden. De commits omvatten de zes thermische patches, de batterijpatch, de twee add-onbuildcommits en drie integratiemerges. De twee thermische portbranches hebben dezelfde feature-inhoud op de nieuwe basis. De oorspronkelijke branches, historische fixtures en productietag blijven bereikbaar. De forkconfiguratie voor de upstream-workflow `publish_docker-test.yaml` is vóór de merge uitgeschakeld. Die workflow kon bij een push naar `master` automatisch naar GHCR publiceren. GitHub bevestigde `disabled_manually`. [PR #4](https://github.com/ErikT80/emhass/pull/4) is vervolgens regulier gemerged. `origin/master` staat op `2ee2c6fd`, met een identieke tree aan `v0.20.0` en behoud van het oude `master` als voorouder.
+`origin/master..f0df3b9e` bevat twaalf commits en 25 gewijzigde bestanden. De commits omvatten de zes thermische patches, de batterijpatch, de twee add-onbuildcommits en drie integratiemerges. De twee thermische portbranches hebben dezelfde feature-inhoud op de nieuwe basis. `git range-diff` koppelt vijf van de zes oude patches exact. De zesde telt in de versie op 0.18.10 via de upstream-binary voor een volledige ON-stap, terwijl de oudere versie de bestaande ON-binary gebruikte. De port behoudt de 0.20.0-regel dat een eventuele fractiestap niet als volledige stap telt voor minimum-on. De reeks bestaat uit `0f93d9ff`, `aed8c0a6`, `55da362a`, `ccb9efe6`, `2caad4d1`, `9efabe7f`, `310af133`, `4163effb`, `1dbc1bff`, `9c1eb415`, `8220e430` en `f0df3b9e`. De oorspronkelijke thermische serie begon boven upstream-commit `26385683`, de upstreamgerichte serie en batterijpatch direct boven fork-0.18.10 `c0377eaa`. De merge naar fork-0.18.9 haalde `08047a9c` binnen. De oorspronkelijke branches, historische fixtures en productietag blijven bereikbaar. De forkconfiguratie voor de upstream-workflow `publish_docker-test.yaml` is vóór de merge uitgeschakeld. Die workflow kon bij een push naar `master` automatisch naar GHCR publiceren. GitHub bevestigde `disabled_manually`. [PR #4](https://github.com/ErikT80/emhass/pull/4) is vervolgens regulier gemerged. `origin/master` staat op `2ee2c6fd`, met een identieke tree aan `v0.20.0` en behoud van het oude `master` als voorouder.
 
 De officiële vergelijking 0.18.10–0.20.0 telt 344 commits en 172 gewijzigde bestanden. De tussenliggende diffs tellen 97 bestanden voor 0.19.0 en 121 voor 0.20.0. Voor de beoordeling zijn de forkpatches vergeleken met de uitgebrachte upstream-tree en de eerdere productietree. Alleen de specifieke optimizer-, compiler-, cache-, configuratie- en metadatawijzigingen zijn overgenomen. De oude offline-startaanpassing aan Dockerfile is vervallen. Upstream start rechtstreeks vanuit de tijdens de build geïnstalleerde virtualenv.
 
@@ -71,11 +71,18 @@ uv run --no-sync pytest -q tests/test_heat_topology_configured_loads.py \
 | Thermische featurebranch | 109 | 0 | 0 | 903 door de zoekexpressie gedeselecteerd. |
 | Upstream-georiënteerde thermische branch | 109 | 0 | 0 | Zelfde featurecommit, afzonderlijke omgeving. |
 | Kandidaat-release, private state en OpenAPI | 30 | 0 | 0 | Inclusief enabled, disabled en relaxed MPC. |
+| Kandidaat-compiler, runtimegrenzen, release en OpenAPI op finale broncode | 655 | 0 | 0 | CPython 3.13.5, 1.712 subtests geslaagd. |
+| Kandidaat-DST deel van de volledige suite | 7.626 | 0 | 42 | Daarnaast 70 verwachte xfails. |
 | Kandidaat-runtime, browser, API en private opslag onder Python 3.12 | 1543 | 1 | 1 | Windows-junctiontest overgeslagen op Linux. |
 | Vroege schone 0.20-baseline onder Python 3.12 | 2278 | 0 | 0 | 70 verwachte xfails. De volledige run is afgebroken om de kandidaat te prioriteren. |
 | Vroege oude productie onder Python 3.12 | 2331 | 0 | 0 | 70 verwachte xfails. De volledige run is afgebroken om de kandidaat te prioriteren. |
 
 De gefaalde securitytest is `TestDatabaseFlagReaders::test_only_a_regular_file_or_a_folder_is_loaded`. De gebundelde CPython 3.12.14/OpenSSL-omgeving telt twee CA's in plaats van één. Dezelfde ongewijzigde test faalt afzonderlijk op de schone officiële release en slaagt op beide checkouts op systeem-Python 3.13.5. Er zijn geen productiecontroles aangepast om dit resultaat te beïnvloeden.
+
+De overshoottest `tests/test_optimization.py::TestOptimization::test_overshoot_gate_follows_the_source_lag` faalde op dezelfde manier op kandidaat en officiële 0.20.0 onder Python 3.13.5. De solver bereikt vóór de ingestelde limiet een geldig incumbent met een gemelde MIP-gap. De test eist `Optimal` en ziet `Optimal (Incumbent)`. De solverstatus en assertion blijven intact.
+
+De afzonderlijke suite `tests/test_ha_reply_bounds.py` slaagde op beide checkouts met 164 tests en 132 subtests.
+
 
 De volledige kandidaatsuite wordt zonder filter op 0.20.0 gerund in twee complementaire delen. De twee contexten hebben eigen pytest-mappen en XML-rapporten.
 
@@ -104,6 +111,8 @@ uv run --no-sync python /pad/naar/kandidaat/scripts/replay_ems_mpc.py > /tmp/rep
 
 De replay gebruikt synthetische EMS-forecasts en een vaste klok. Hij rijdt het bestaande geauthenticeerde dry-run-endpoint via de Quart-testclient en gebruikt testdata voor de Home Assistant-input. Vergelijk de status, kosten, import/export, vermogens- en SoC-reeksen, warmtepompstarts, temperaturen, applianceprofielen, schema en looptijden uit de JSON-regels. Een `Optimal (Incumbent)` gebruikt een feitelijk behaalde oplossing voor een solver met tijdlimiet. Vergelijk optimaliteit met aandacht voor de best bound en MIP-gap. De replay gebruikt opgeslagen tijdzoneconfiguratie zoals de EMS. De aanvullende proef met een tijdzoneoverride in de oude versie reproduceerde een `UnknownTimeZoneError`; die override staat niet in de huidige EMS-payload.
 
+De eerste meetreeks gebruikte een solverlimiet van 20 seconden en slechts voor het eerste tijdvak een thermische bovengrens. De vergelijkingsreeks daaronder volgt de daadwerkelijke EMS-vorm, met een onder- en bovengrens voor ieder tijdvak.
+
 | Scenario | Kosten oud | Kosten kandidaat | Import/export oud (kWh) | Import/export kandidaat (kWh) | Request oud / kandidaat (s) |
 | --- | ---: | ---: | --- | --- | --- |
 | normal-288 | 1.907689 | 1.916752 | 88.191 / 3.824 | 88.327 / 3.795 | 23.27 / 23.21 |
@@ -124,6 +133,15 @@ Beide versies hielden de AC-ontlaadlimiet op maximaal 2.400 W, met nul cross-flo
 
 De 480-stappenvergelijking met 20 seconden solverlimiet gaf op beide een `Optimal (Incumbent)`. De solver rapporteerde een MIP-gap van 139,25% op oud en 29,30% op de kandidaat. Het kostenverschil op die tijdlimiet is daarom geen bewijs van een economische regressie of gelijkwaardigheid. Bij een tweede run met 90 seconden solverlimiet gaven beide builds `Optimal`, kosten 2,165863, import 151,174876 kWh en export 3,806713 kWh. Beide haalden het ingestelde eind-SOC-paar en planden 197 ON-stappen met 22 starts. De kandidaataanvraag duurde in deze run 80,31 seconden en de oude 60,41 seconden, met andere jobs op dezelfde Cloud-machine. Een afzonderlijke timing-kwalificatie op de HA-host blijft nodig vóór dispatch. Met beide forkopties uit kwam de 60-stappenproef op schoon upstream en de kandidaat overeen in kosten, import/export, comfort, warmteplanning en alle drie applianceprofielen. De droge rolling replay bevriest opeenvolgende tijdvakken. Cachehit en -invalidatie zijn in levende optimizer-tests gecontroleerd.
 
+Met een comfortband van 19,3–21,0 °C op ieder tijdvak en een solverlimiet van 90 seconden gaven beide builds in alle drie volgende scenario's `Optimal`. De kosten, import/export, batterijtrajecten, gemodelleerde starts en sequenties kwamen overeen. Er waren nul cross-flowstappen, nul te korte nieuwe warmtepompruns en nul overschrijdingen in 576 respectievelijk 960 gecontroleerde comfortgrenzen. De lopende wasmachinesequentie zette bij stap 0 haar suffix voort vanaf het interne nulvermogensinterval, zonder herstart. Alle drie apparaten haalden hun deadline en de maximale afwijking van het verwachte sequentieprofiel was 0 W.
+
+| Scenariorun met volledige comfortband | Kosten beide | Import/export beide (kWh) | Request oud / kandidaat (s) |
+| --- | ---: | --- | --- |
+| 288 kwartieren | 1,796050 | 89,429148 / 5,065960 | 47,90 / 42,81 |
+| 480 kwartieren | 2,051198 | 152,457490 / 5,077306 | 83,07 / 82,20 |
+| Lopende wasmachinesequentie | 1,756357 | 88,846438 / 5,065960 | 52,30 / 54,12 |
+
+
 
 ### Docker
 
@@ -136,7 +154,21 @@ docker build --platform linux/arm64 --build-arg TARGETARCH=aarch64 \
 bash .github/scripts/smoke_emhass_thermal_test.sh emhass-ems-candidate:aarch64
 ```
 
-De AMD64-build slaagde lokaal met de Cloud-CA als BuildKit-secret. De standaardbuild zonder die CA stopte bij `uv python install` met `UnknownIssuer`. De beheeromgeving gebruikt Docker VFS. Deze kon de image bij beide startpogingen wegens onvoldoende schijfruimte niet naar een containerlaag kopiëren. Een ARM64-build op deze AMD64-host haalde de base-image op, maar stopte met `exec format error` bij de eerste `RUN`. Een native ARM64-runner of werkende emulatie is nodig voor die lokale check. De lokaal gebouwde AMD64-image is na de mislukte startpogingen verwijderd om de testomgeving te herstellen. GitHub Actions leverde aanvullend een geslaagde build en uitgebreide smoke-test voor beide architecturen op kandidaatrevisie `6b7d3c6c`. Dit vervangt de lokale containerkwalificatie niet. [Github Actions](https://github.com/ErikT80/emhass/actions/runs/47916690815)
+De AMD64-build slaagde lokaal met de Cloud-CA als BuildKit-secret. De standaardbuild zonder die CA stopte bij `uv python install` met `UnknownIssuer`. De beheeromgeving gebruikt Docker VFS. Deze kon de image bij beide startpogingen wegens onvoldoende schijfruimte niet naar een containerlaag kopiëren. Een ARM64-build op deze AMD64-host haalde de base-image op, maar stopte met `exec format error` bij de eerste `RUN`. Een native ARM64-runner of werkende emulatie is nodig voor die lokale check. De lokaal gebouwde AMD64-image is na de mislukte startpogingen verwijderd om de testomgeving te herstellen. GitHub Actions leverde aanvullend een geslaagde build en uitgebreide smoke-test voor beide architecturen op kandidaatrevisie `f1d3b17f`, met dezelfde verpakte runtimecode als de finale kandidaat. Dit vervangt de lokale containerkwalificatie niet. [GitHub Actions](https://github.com/ErikT80/emhass/actions/runs/47917799855)
+
+Het lokale BuildKit-commando met de Cloud-CA gebruikt een tijdelijke kopie van de Dockerfile. Het laat het certificaat buiten de image en houdt TLS-verificatie actief.
+
+```bash
+dockerfile=$(mktemp /tmp/emhass-Dockerfile.XXXXXX)
+sed -e 's@^RUN uv python install@RUN --mount=type=secret,id=proxy_ca,required=true SSL_CERT_FILE=/run/secrets/proxy_ca uv python install@' \
+  -e 's@^RUN apt-get update@RUN --mount=type=secret,id=proxy_ca,required=true export SSL_CERT_FILE=/run/secrets/proxy_ca \&\& apt-get update@' \
+  Dockerfile > "$dockerfile"
+docker build -f "$dockerfile" --secret id=proxy_ca,src=/etc/ssl/certs/ca-certificates.crt \
+  --platform linux/amd64 --build-arg TARGETARCH=amd64 \
+  --build-arg BUILD_VERSION=v0.20.0-ems1 -t emhass-ems-candidate:amd64 .
+rm -f "$dockerfile"
+```
+
 
 ## Migratie en rollback
 
