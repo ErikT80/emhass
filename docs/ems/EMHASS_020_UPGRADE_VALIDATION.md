@@ -2,7 +2,7 @@
 
 ## Status
 
-Releasecandidate voor review in [PR #1](https://github.com/ErikT80/emhass/pull/1). Upstream is tag `v0.20.0`, commit `02717ec4685ab1c30067c44b8ee7de73dc6c7e75`. De productiebaseline is tag `v0.18.10-ems1`, commit `f0df3b9ea9d178b1ccd727fc0d055a1bbc89a781`. De kandidaat meldt `0.20.0+ems1` in Python en in de bestaande API-versievelden. De beoogde add-on- en imagetag is `v0.20.0-ems1`.
+Releasecandidate voor review in [PR #1](https://github.com/ErikT80/emhass/pull/1). Upstream is tag `v0.20.0`, commit `02717ec4685ab1c30067c44b8ee7de73dc6c7e75`. De productiebaseline is tag `v0.18.10-ems1`, commit `f0df3b9ea9d178b1ccd727fc0d055a1bbc89a781`. De kandidaat meldt `0.20.0+ems1` in Python en in de bestaande API-versievelden. De beoogde add-on- en imagetag is `v0.20.0-ems1`. De lokaal gebouwde wheel bevat `Version: 0.20.0+ems1`.
 
 ## Git-inventaris en branchstrategie
 
@@ -12,8 +12,8 @@ Bij aanvang meldde `git ls-remote --heads --tags origin` acht branches en één 
 | --- | --- | --- | --- |
 | `master` | `c0377eaa` | 0.18.10. De tree verschilt van de officiële 0.18.10-tag met twee binaire testfixtures. | [PR #4](https://github.com/ErikT80/emhass/pull/4) bevat `ddfe195e`, met het vorige `master` als eerste ouder en de exacte upstream-tree. |
 | `feature/battery-fleet-exclusive-direction` | `9c1eb415` | Eén batterijcommit boven fork-`master`. | `feature/battery-fleet-exclusive-direction-v0.20.0` op `fd1b2bcf`. [PR #3](https://github.com/ErikT80/emhass/pull/3) bevat configuratie-, batterij- en omvormertests. |
-| `feature/heat-topology-minimum-on-time` | `310af133` | Zes thermische commits en de merge naar fork-0.18.9, met cachefix. | `feature/heat-topology-minimum-on-time-v0.20.0` op `1633b824`. Gerichte thermische, runtime- en cachetests. |
-| `feature/heat-topology-minimum-on-time-upstream` | `33ce84e3` | Dezelfde zes thermische veranderingen als een afzonderlijke patchserie op de 0.18.10-forkbasis. | `feature/heat-topology-minimum-on-time-upstream-v0.20.0` wijst eveneens naar `1633b824`. De gedeelde port heeft geen EMS- of add-onbestanden. [PR #2](https://github.com/ErikT80/emhass/pull/2) |
+| `feature/heat-topology-minimum-on-time` | `310af133` | Zes thermische commits en de merge naar fork-0.18.9, met cachefix. | `feature/heat-topology-minimum-on-time-v0.20.0` op `1851024a`. Gerichte thermische, runtime- en cachetests. |
+| `feature/heat-topology-minimum-on-time-upstream` | `33ce84e3` | Dezelfde zes thermische veranderingen als een afzonderlijke patchserie op de 0.18.10-forkbasis. | `feature/heat-topology-minimum-on-time-upstream-v0.20.0` wijst eveneens naar `1851024a`. De gedeelde port heeft geen EMS- of add-onbestanden. [PR #2](https://github.com/ErikT80/emhass/pull/2) |
 | `release/thermal-min-on-v0.18.9` | `f0df3b9e` | De historische branchnaam eindigt op 0.18.9. De head is de 0.18.10-ems1-productierelease. | Behouden als rollbackbasis. |
 | `validation/emhass-v0.18.10-ems1` | `667856ae` | Productie plus historische validatieworkflow. | Behouden als historische validatiebranch. |
 | `validation/emhass-v0.20.0-base` | `02717ec4` | Exact de officiële upstream-release. | Schone test- en vergelijkingsbasis voor de kandidaat en beide features. |
@@ -29,7 +29,7 @@ De officiële vergelijking 0.18.10–0.20.0 telt 344 commits en 172 gewijzigde b
 - Warmtebronnen krijgen per flow een native minimumduur, met de upstream per-parametergrens en de bestaande totale minimumtijdbegroting. Dezelfde compilatie voedt de save- en runtime-begrotingen. In append-modus beginnen de flowindices na de gewone lasten. Topologieën zonder positieve bronduur behouden in replacement-modus hun native minimumtijden. Bij positieve duur worden late starts geweigerd en wordt gemeten elapsed time via de native carryover verwerkt. Ontbrekende status en elapsed time leveren waarschuwingen op. Met een relaxed resultaat kan de EMS geen gevalideerde minimale draaitijd afleiden. De coordinator accepteert deze thermische constraint niet.
 - De minimumvermogensgrens blijft onderdeel van de structurele cache-key. De vlootoptie en gecompileerde warmteparameters doen dat ook. Upstream omzeilt bewust de optimizer-cache bij gedeelde thermische tanks. Een API-dry-run hoort geen levende optimizer-cache of resultaten te muteren.
 - De upstreambestanden voor private opslag, signing, browser- en ingressguard, authenticatie, veilige HTTP/DB-clients en logrotatie zijn ongewijzigd. De add-onschema's geven `emhass_allowed_hosts` en `emhass_frame_ancestors` door aan de bestaande upstream-guard. Het private `DATA_PATH` blijft de bron voor `params.json`, `injection_dict.json` en `data_signing.key`. Een afwijkend `data_path` is alleen voor toegestane input. De tests bestrijken migratie, private rechten en atomic writes, resultaatimport, HMAC-validatie, bescherming tegen onbetrouwbare opgeslagen modellen, Host/Origin, CSP, trusted ingress en Bearer-authenticatie.
-- In PR #1 zijn automatische validatie en expliciete releasepublicatie gescheiden. Automatische workflows hebben leesrechten en draaien de tests, schema- en Ruff-controles, en lokale builds zonder upload. Upstream publicatieworkflows krijgen op de kandidaat een repositoryvoorwaarde. Forkpublicatie vereist een handmatige run op de specifieke releasetag en een gekwalificeerde commit-SHA. Beide Docker-architecturen moeten hun smoke-tests doorlopen voordat de release-manifesttag wordt geschreven. Configureer voor promotie de deployment environment `emhass-ems-release` met de gewenste reviewers.
+- In PR #1 zijn automatische validatie en expliciete releasepublicatie gescheiden. Automatische workflows hebben leesrechten en draaien de tests, schema- en Ruff-controles, en lokale builds zonder upload. Upstream publicatieworkflows krijgen op de kandidaat een repositoryvoorwaarde. Forkpublicatie gebruikt de bestaande workflow `Publish Docker` en is beperkt tot een handmatige run op de specifieke releasetag. Koppel de tag bij een latere promotie aan de gekwalificeerde commit. Beide Docker-architecturen moeten hun smoke-tests doorlopen voordat de release-manifesttag wordt geschreven. Configureer voor promotie de deployment environment `emhass-ems-release` met de gewenste reviewers.
 
 ## EMS-compatibiliteit
 
@@ -67,7 +67,7 @@ uv run --no-sync pytest -q tests/test_heat_topology_configured_loads.py \
 
 | Testuitvoering | Geslaagd | Gefaald | Overgeslagen | Aanvulling |
 | --- | ---: | ---: | ---: | --- |
-| Batterij- en omvormersuite, aparte branch | 284 | 0 | 0 | De later toegevoegde tijdsafhankelijke groepstest slaagde apart op de kandidaat. |
+| Batterij- en omvormersuite, aparte branch | 285 | 0 | 0 | Inclusief tijdsafhankelijk groepsbudget met batterij. |
 | Thermische featurebranch | 109 | 0 | 0 | 903 door de zoekexpressie gedeselecteerd. |
 | Upstream-georiënteerde thermische branch | 109 | 0 | 0 | Zelfde featurecommit, afzonderlijke omgeving. |
 | Kandidaat-release, private state en OpenAPI | 30 | 0 | 0 | Inclusief enabled, disabled en relaxed MPC. |
@@ -75,7 +75,7 @@ uv run --no-sync pytest -q tests/test_heat_topology_configured_loads.py \
 | Vroege schone 0.20-baseline onder Python 3.12 | 2278 | 0 | 0 | 70 verwachte xfails. De volledige run is afgebroken om de kandidaat te prioriteren. |
 | Vroege oude productie onder Python 3.12 | 2331 | 0 | 0 | 70 verwachte xfails. De volledige run is afgebroken om de kandidaat te prioriteren. |
 
-De gefaalde securitytest is `TestDatabaseFlagReaders::test_only_a_regular_file_or_a_folder_is_loaded`. De gebundelde CPython 3.12.14/OpenSSL-omgeving telt twee CA's in plaats van één. Dezelfde ongewijzigde test faalt afzonderlijk op de schone officiële release en slaagt daar op systeem-Python 3.13.5. Er zijn geen productiecontroles aangepast om dit resultaat te beïnvloeden.
+De gefaalde securitytest is `TestDatabaseFlagReaders::test_only_a_regular_file_or_a_folder_is_loaded`. De gebundelde CPython 3.12.14/OpenSSL-omgeving telt twee CA's in plaats van één. Dezelfde ongewijzigde test faalt afzonderlijk op de schone officiële release en slaagt op beide checkouts op systeem-Python 3.13.5. Er zijn geen productiecontroles aangepast om dit resultaat te beïnvloeden.
 
 De volledige kandidaatsuite wordt zonder filter op 0.20.0 gerund in twee complementaire delen. De twee contexten hebben eigen pytest-mappen en XML-rapporten.
 
@@ -122,7 +122,7 @@ De replay gebruikt synthetische EMS-forecasts en een vaste klok. Hij rijdt het b
 
 Beide versies hielden de AC-ontlaadlimiet op maximaal 2.400 W, met nul cross-flow en nul te korte nieuwe warmtepompruns in de haalbare scenario's. De 288-stappenreplay inclusief beide DST-overgangen behield de UTC-tijdas en schema 1.1. De huidige directionele blokkade heeft eerst effect op 0.20.0. De oude versie negeerde het nieuwe veld. De synthetische infeasible case gaf bij beide versies `Infeasible` en geen bruikbaar plan. De horizon-eindcase hield de warmtebron uit en kostte op beide exact 2,691060. De lokale tests forceren daarnaast een echte relaxed hersolve om te verifiëren welke constraints behouden blijven en welke waarschuwingen voor thermische minimumduur worden afgegeven.
 
-De 480-stappenvergelijking met 20 seconden solverlimiet gaf op beide een `Optimal (Incumbent)`. De solver rapporteerde een MIP-gap van 139,25% op oud en 29,30% op de kandidaat. Het kostenverschil op die tijdlimiet is daarom geen bewijs van een economische regressie of gelijkwaardigheid. De droge rolling replay bevriest opeenvolgende tijdvakken. Cachehit en -invalidatie zijn in levende optimizer-tests gecontroleerd.
+De 480-stappenvergelijking met 20 seconden solverlimiet gaf op beide een `Optimal (Incumbent)`. De solver rapporteerde een MIP-gap van 139,25% op oud en 29,30% op de kandidaat. Het kostenverschil op die tijdlimiet is daarom geen bewijs van een economische regressie of gelijkwaardigheid. Bij een tweede run met 90 seconden solverlimiet gaven beide builds `Optimal`, kosten 2,165863, import 151,174876 kWh en export 3,806713 kWh. Beide haalden het ingestelde eind-SOC-paar en planden 197 ON-stappen met 22 starts. De kandidaataanvraag duurde in deze run 80,31 seconden en de oude 60,41 seconden, met andere jobs op dezelfde Cloud-machine. Een afzonderlijke timing-kwalificatie op de HA-host blijft nodig vóór dispatch. Met beide forkopties uit kwam de 60-stappenproef op schoon upstream en de kandidaat overeen in kosten, import/export, comfort, warmteplanning en alle drie applianceprofielen. De droge rolling replay bevriest opeenvolgende tijdvakken. Cachehit en -invalidatie zijn in levende optimizer-tests gecontroleerd.
 
 
 ### Docker
@@ -136,7 +136,7 @@ docker build --platform linux/arm64 --build-arg TARGETARCH=aarch64 \
 bash .github/scripts/smoke_emhass_thermal_test.sh emhass-ems-candidate:aarch64
 ```
 
-De AMD64-build slaagde lokaal met de Cloud-CA als BuildKit-secret. De standaardbuild zonder die CA stopte bij `uv python install` met `UnknownIssuer`. De beheeromgeving gebruikt Docker VFS. Deze kon de image bij beide startpogingen wegens onvoldoende schijfruimte niet naar een containerlaag kopiëren. Een ARM64-build op deze AMD64-host haalde de base-image op, maar stopte met `exec format error` bij de eerste `RUN`. Een native ARM64-runner of werkende emulatie is nodig voor die lokale check. Docker- en CI-resultaten krijgen ieder hun eigen kwalificatie.
+De AMD64-build slaagde lokaal met de Cloud-CA als BuildKit-secret. De standaardbuild zonder die CA stopte bij `uv python install` met `UnknownIssuer`. De beheeromgeving gebruikt Docker VFS. Deze kon de image bij beide startpogingen wegens onvoldoende schijfruimte niet naar een containerlaag kopiëren. Een ARM64-build op deze AMD64-host haalde de base-image op, maar stopte met `exec format error` bij de eerste `RUN`. Een native ARM64-runner of werkende emulatie is nodig voor die lokale check. De lokaal gebouwde AMD64-image is na de mislukte startpogingen verwijderd om de testomgeving te herstellen. GitHub Actions leverde aanvullend een geslaagde build en uitgebreide smoke-test voor beide architecturen op kandidaatrevisie `6b7d3c6c`. Dit vervangt de lokale containerkwalificatie niet. [Github Actions](https://github.com/ErikT80/emhass/actions/runs/47916690815)
 
 ## Migratie en rollback
 
