@@ -965,33 +965,28 @@ def compile_heat_topology(topology: dict) -> dict:
             if not isinstance(entry, dict) or entry.get("id") in (None, ""):
                 raise ValueError(f"heat_topology.{kind}[{i}] is missing the required 'id' field")
 
-    for src in sources:
+    for i, src in enumerate(sources):
         value = src.get("minimum_on_timesteps", 0)
+        field = f"heat_topology.sources[{i}].minimum_on_timesteps"
         if (
             isinstance(value, bool)
             or not isinstance(value, int)
             or _bound_fault("def_minimum_on_time", value) is not None
         ):
             raise RuntimeParamError(
-                f"heat_topology.sources[{src['id']}].minimum_on_timesteps must be "
-                f"a non-negative integer no greater than {PARAM_BOUNDS['def_minimum_on_time'][2]}"
+                f"{field} must be a non-negative integer no greater than "
+                f"{PARAM_BOUNDS['def_minimum_on_time'][2]}"
             )
-        if value > 0:
-            semi_cont = bool(src.get("treat_as_semi_cont", True))
-            power_field = "nominal_power" if semi_cont else "min_power"
-            try:
-                power = float(src.get(power_field, 0))
-            except (TypeError, ValueError, OverflowError):
-                power = float("nan")
-            if not math.isfinite(power) or power <= 0:
-                if semi_cont:
-                    raise ValueError(
-                        f"heat_topology.sources[{src['id']}].minimum_on_timesteps requires "
-                        "finite nominal_power > 0 when treat_as_semi_cont is true"
-                    )
-                raise ValueError(
-                    f"heat_topology.sources[{src['id']}].minimum_on_timesteps requires "
-                    "finite min_power > 0 when treat_as_semi_cont is false"
+        if value == 0:
+            continue
+        fields = ["nominal_power"]
+        if not src.get("treat_as_semi_cont", True):
+            fields.append("min_power")
+        for power_field in fields:
+            power = _bound_number(src.get(power_field, 0))
+            if power is None or not 0 < power <= MAX_LOAD_NUMBER:
+                raise RuntimeParamError(
+                    f"{field} requires finite {power_field} > 0 and <= {MAX_LOAD_NUMBER:g}"
                 )
 
     src_by_id = {s["id"]: s for s in sources}

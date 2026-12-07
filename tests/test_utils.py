@@ -3399,7 +3399,9 @@ class TestUtils(unittest.IsolatedAsyncioTestCase):
             topo["sources"][0]["minimum_on_timesteps"] = value
             with (
                 self.subTest(value=value),
-                self.assertRaisesRegex(ValueError, r"hp.*minimum_on_timesteps"),
+                self.assertRaisesRegex(
+                    ValueError, r"heat_topology\.sources\[0\]\.minimum_on_timesteps"
+                ),
             ):
                 utils.compile_heat_topology(topo)
 
@@ -3415,7 +3417,7 @@ class TestUtils(unittest.IsolatedAsyncioTestCase):
             with (
                 self.subTest(min_power=min_power),
                 self.assertRaisesRegex(
-                    ValueError, r"hp.*minimum_on_timesteps.*min_power > 0.*treat_as_semi_cont"
+                    ValueError, r"heat_topology\.sources\[0\]\.minimum_on_timesteps.*min_power > 0"
                 ),
             ):
                 utils.compile_heat_topology(topo)
@@ -3434,19 +3436,23 @@ class TestUtils(unittest.IsolatedAsyncioTestCase):
         topo = self._hp_booster_extend_topo(extend=False)
         source = topo["sources"][0]
         source.update(minimum_on_timesteps=4, treat_as_semi_cont=False)
-        for invalid in (None, "invalid", "nan", float("nan"), float("inf"), float("-inf")):
+        for invalid in (True, None, "invalid", "nan", float("nan"), float("inf"), float("-inf")):
             source["min_power"] = invalid
             with (
                 self.subTest(min_power=invalid),
-                self.assertRaisesRegex(ValueError, r"hp.*minimum_on_timesteps.*min_power"),
+                self.assertRaisesRegex(
+                    ValueError, r"heat_topology\.sources\[0\]\.minimum_on_timesteps.*min_power"
+                ),
             ):
                 utils.compile_heat_topology(topo)
-        source.update(treat_as_semi_cont=True, min_power=0)
-        for invalid in (0, None, "invalid", float("inf"), float("nan")):
+        source["min_power"] = 440
+        for invalid in (True, 0, None, "invalid", float("inf"), float("nan")):
             source["nominal_power"] = invalid
             with (
                 self.subTest(nominal_power=invalid),
-                self.assertRaisesRegex(ValueError, r"hp.*minimum_on_timesteps.*nominal_power"),
+                self.assertRaisesRegex(
+                    ValueError, r"heat_topology\.sources\[0\]\.minimum_on_timesteps.*nominal_power"
+                ),
             ):
                 utils.compile_heat_topology(topo)
         source["nominal_power"] = 0
