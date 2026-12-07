@@ -256,6 +256,7 @@ def main():
     parser.add_argument("--case", action="append", help="Run the named case only (repeatable)")
     parser.add_argument("--thermal-cap", type=int, default=5000)
     parser.add_argument("--solver-timeout", type=int, default=20)
+    parser.add_argument("--disable-extensions", action="store_true")
     args = parser.parse_args()
 
     def configure(params):
@@ -280,6 +281,11 @@ def main():
                 if args.case and name not in args.case:
                     continue
                 body["lp_solver_timeout"] = args.solver_timeout
+                if args.disable_extensions:
+                    body["set_battery_fleet_exclusive_direction"] = False
+                    for source in body["heat_topology"]["sources"]:
+                        source.pop("minimum_on_timesteps", None)
+
                 try:
                     with _web(data) as client, _from_file(), time_machine.travel(now, tick=False):
                         row = measure(*asyncio.run(request(client, body)), name, body)
