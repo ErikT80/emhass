@@ -62,8 +62,8 @@ def payload(n, thermal_cap):
                     "loss_coefficient": 0.1543,
                     "thermal_inertia": 0.5,
                     "start_temperature": 20.2,
-                    "min_temperatures": [19.3],
-                    "max_temperatures": [21.0],
+                    "min_temperatures": [19.3] * n,
+                    "max_temperatures": [21.0] * n,
                 }
             ],
             "flows": [{"from": "elga", "to": "house"}],
@@ -131,7 +131,9 @@ def scenarios(thermal_cap):
     near_end["def_current_state"] = [False] * 5
     near_end["def_current_on_timesteps"] = [0] * 5
     near_end["def_availability"] = [1, 1, 1, 1, [0] * 58 + [1, 1]]
-    near_end["heat_topology"]["storage"][0]["min_temperatures"] = [16.0]
+    near_end["heat_topology"]["storage"][0]["min_temperatures"] = [16.0] * near_end[
+        "prediction_horizon"
+    ]
     near_end["load_cost_forecast"][-2:] = [-0.5, -0.5]
     yield "thermal-horizon-end", DAY, near_end
     next_tick = deepcopy(base)
