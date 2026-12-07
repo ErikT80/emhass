@@ -3,7 +3,7 @@
   "info": {
     "title": "EMHASS API",
     "version": "1.1",
-    "description": "Machine-readable contract for the EMHASS JSON API. `default` values are sourced from param_definitions.json (the maintainer-declared source of truth); runtime currently loads config_defaults.json, which is kept aligned but not enforced in code.\n\nAuthentication: every operation except `/healthz` needs `Authorization: Bearer <token>`, where the token is `EMHASS_API_TOKEN` or `emhass_api_token` (options.json, secrets file), or the token EMHASS generated into `<data folder>/emhass_api_token` when none is configured. With no usable token the server answers 503. Home Assistant add-on users reach the web UI through ingress, which needs no token. See docs/api_authentication.md."
+    "description": "Machine-readable contract for the EMHASS JSON API. `default` values are sourced from param_definitions.json (the maintainer-declared source of truth); runtime currently loads config_defaults.json, which is kept aligned but not enforced in code.\n\nAuthentication: every operation except `/healthz` needs `Authorization: Bearer <token>`, where the token is `EMHASS_API_TOKEN` or `emhass_api_token` (options.json, secrets file), or the token EMHASS generated into `<data folder>/emhass_api_token` when none is configured. With no usable token the server answers 503. Home Assistant add-on users reach the web UI through ingress, which needs no token. The participant API (`/participant/v1/...`, opt-in) is the exception: it takes the `participant_token` secret as its bearer token instead (participantToken), never the API token, and is not served through ingress. See docs/api_authentication.md."
   },
   "security": [
     {
@@ -244,6 +244,179 @@
         }
       }
     },
+    "/participant/v1/{op}": {
+      "get": {
+        "parameters": [
+          {
+            "name": "op",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "describe"
+              ]
+            }
+          }
+        ],
+        "summary": "describe: this EMHASS's devices, served to a coordinator (opt-in)",
+        "description": "The participant API (draft), off unless participant_api is set; every call presents the participant_token secret as a bearer token.",
+        "externalDocs": {
+          "url": "https://github.com/davidusb-geek/emhass/blob/master/src/emhass/static/participant-api/participant-api.v1.json",
+          "description": "participant-api.v1.json"
+        },
+        "security": [
+          {
+            "participantToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Its description (describe)"
+          },
+          "401": {
+            "description": "No or a wrong token"
+          },
+          "404": {
+            "description": "participant_api is not set"
+          },
+          "503": {
+            "description": "No participant_token, params.pkl unreadable, or more than one web worker (WEB_CONCURRENCY)"
+          }
+        }
+      },
+      "post": {
+        "parameters": [
+          {
+            "name": "op",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "baseline",
+                "query",
+                "commit"
+              ]
+            }
+          }
+        ],
+        "summary": "baseline, query or commit (participant API, opt-in)",
+        "description": "Queries have no effect; a commit publishes the chosen plan, saves it as the latest results and records it for /api/v1/plan.",
+        "externalDocs": {
+          "url": "https://github.com/davidusb-geek/emhass/blob/master/src/emhass/static/participant-api/participant-api.v1.json",
+          "description": "participant-api.v1.json"
+        },
+        "security": [
+          {
+            "participantToken": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "baseline and query: a horizon and prices; commit: the chosen answer. Bodies are participant-api.v1.json (externalDocs).",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "An answer, or a commit's record (one sent again)"
+          },
+          "202": {
+            "description": "A commit taken: it runs now; its outcome is at GET /participant/v1/commit/{id}"
+          },
+          "400": {
+            "description": "Not a query or commit of this API"
+          },
+          "401": {
+            "description": "No or a wrong token"
+          },
+          "404": {
+            "description": "participant_api is not set"
+          },
+          "408": {
+            "description": "The body did not arrive within 30 s"
+          },
+          "409": {
+            "description": "A horizon it cannot plan, a plan it did not give, or a commit that could not start (the live-optimization lock unavailable, its record not saved): nothing ran"
+          },
+          "413": {
+            "description": "A body over 1 MiB"
+          },
+          "429": {
+            "description": "A commit while a live optimization runs; retry after the delay in Retry-After",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying the request.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No participant_token, params.pkl unreadable, or more than one web worker (WEB_CONCURRENCY); retry after Retry-After",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying the request.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/participant/v1/commit/{commit_id}": {
+      "parameters": [
+        {
+          "name": "commit_id",
+          "in": "path",
+          "required": true,
+          "description": "The commit's id: the query_id its POST named",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "summary": "A commit's outcome (participant API, opt-in)",
+        "description": "The record of a commit (CommitResult in participant-api.v1.json): running, accepted, refused or partial. Asked for after a commit's answer, or after none came, to learn whether it ran.",
+        "externalDocs": {
+          "url": "https://github.com/davidusb-geek/emhass/blob/master/src/emhass/static/participant-api/participant-api.v1.json",
+          "description": "participant-api.v1.json"
+        },
+        "security": [
+          {
+            "participantToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Its record: it ended (accepted, refused or partial)"
+          },
+          "202": {
+            "description": "Its record: still running"
+          },
+          "401": {
+            "description": "No or a wrong token"
+          },
+          "404": {
+            "description": "No commit of that id (never received, or forgotten), or participant_api is not set"
+          },
+          "503": {
+            "description": "No participant_token, params.pkl unreadable, or more than one web worker (WEB_CONCURRENCY)"
+          }
+        }
+      }
+    },
     "/api/v1/dry-run/{action_name}": {
       "post": {
         "summary": "Solve an optimization and return the plan, writing nothing",
@@ -381,6 +554,279 @@
             "default": "profit",
             "title": "Cost function",
             "description": "Define the type of cost function."
+          },
+          "optimization_backend": {
+            "type": "string",
+            "enum": [
+              "cvxpy",
+              "dantzig_wolfe"
+            ],
+            "default": "cvxpy",
+            "title": "Optimization backend",
+            "description": "cvxpy (default): one MILP over every device, as before. dantzig_wolfe: each device (or group, see site) is planned as its own subproblem by EMHASS's own model, and a coordinator makes the plans agree at the meter and every limit in site. Anything the coordinator cannot plan yet runs on cvxpy, with a log line."
+          },
+          "site": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "maxItems": 64,
+            "items": {
+              "anyOf": [
+                {
+                  "title": "the main meter",
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "id"
+                  ],
+                  "properties": {
+                    "id": {
+                      "const": "grid"
+                    },
+                    "max_import": {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    "max_export": {
+                      "type": "number",
+                      "minimum": 0
+                    }
+                  }
+                },
+                {
+                  "title": "a node",
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "id",
+                    "parent"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]{0,31}$",
+                      "not": {
+                        "pattern": "^(pv|battery[0-9]?|deferrable[0-9]{1,3}|grid|ac|solar)$"
+                      }
+                    },
+                    "parent": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]{0,31}$"
+                    },
+                    "type": {
+                      "type": "string",
+                      "enum": [
+                        "hybrid_inverter",
+                        "inverter",
+                        "panel",
+                        "breaker",
+                        "meter"
+                      ]
+                    },
+                    "max_import": {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    "max_export": {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    "efficiency_import": {
+                      "type": [
+                        "number",
+                        "null"
+                      ],
+                      "exclusiveMinimum": 0,
+                      "maximum": 1
+                    },
+                    "efficiency_export": {
+                      "type": [
+                        "number",
+                        "null"
+                      ],
+                      "exclusiveMinimum": 0,
+                      "maximum": 1
+                    }
+                  }
+                },
+                {
+                  "title": "a limit",
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "id",
+                    "type"
+                  ],
+                  "anyOf": [
+                    {
+                      "required": [
+                        "max_import"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "max_export"
+                      ]
+                    }
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]{0,31}$",
+                      "not": {
+                        "pattern": "^(pv|battery[0-9]?|deferrable[0-9]{1,3}|grid|solar)$"
+                      }
+                    },
+                    "type": {
+                      "const": "limit"
+                    },
+                    "max_import": {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    "max_export": {
+                      "type": "number",
+                      "minimum": 0
+                    }
+                  }
+                },
+                {
+                  "title": "the PV",
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "id",
+                    "parent"
+                  ],
+                  "properties": {
+                    "id": {
+                      "const": "pv"
+                    },
+                    "parent": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]{0,31}$"
+                    }
+                  }
+                },
+                {
+                  "title": "a device",
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "id",
+                    "parent"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "pattern": "^(battery[0-9]?|deferrable[0-9]{1,3})$"
+                    },
+                    "parent": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]{0,31}$"
+                    },
+                    "solver": {
+                      "type": "string",
+                      "enum": [
+                        "emhass"
+                      ],
+                      "default": "emhass"
+                    },
+                    "group": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]{0,31}$",
+                      "not": {
+                        "const": "solar"
+                      }
+                    },
+                    "limits": {
+                      "type": "array",
+                      "maxItems": 16,
+                      "items": {
+                        "type": "string",
+                        "pattern": "^[a-z][a-z0-9_]{0,31}$"
+                      }
+                    }
+                  }
+                },
+                {
+                  "title": "a remote solver (from the configuration only)",
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "id",
+                    "parent",
+                    "solver"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]{0,31}$",
+                      "not": {
+                        "pattern": "^(pv|battery[0-9]?|deferrable[0-9]{1,3}|grid|solar)$"
+                      }
+                    },
+                    "parent": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]{0,31}$"
+                    },
+                    "solver": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "url"
+                      ],
+                      "properties": {
+                        "url": {
+                          "type": "string",
+                          "pattern": "^https?://",
+                          "maxLength": 256
+                        },
+                        "token_secret": {
+                          "type": "string",
+                          "pattern": "^[a-z][a-z0-9_]{0,31}$"
+                        },
+                        "trusted_network": {
+                          "type": "boolean",
+                          "default": false,
+                          "description": "Allow its token over plain http:// to another machine (a trusted home network); https:// is recommended."
+                        }
+                      }
+                    },
+                    "limits": {
+                      "type": "array",
+                      "maxItems": 16,
+                      "items": {
+                        "type": "string",
+                        "pattern": "^[a-z][a-z0-9_]{0,31}$"
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            "title": "Site",
+            "description": "Optional, with a coordinator backend: the house in one list. Each element has an id. 'grid' is the main meter (max_import / max_export, W). Every element but the main meter and the limits names its parent ('grid', the main meter, or a node). A node (any other id: an inverter, a panel, a breaker) has its parent, a type (hybrid_inverter, inverter, panel, breaker, meter), max_import / max_export (W) on its connection to its parent, and efficiency_import / efficiency_export. A limit (type 'limit') caps what the devices tagged with it draw together (max_import / max_export, W), wherever they are. A device (pv, battery0 or battery, deferrable0, ...) has a parent, a group (devices in one group are planned together by EMHASS's model) and limits (limit ids). A remote solver (solver: {url, token_secret, trusted_network}, from the configuration only; its token goes over plain http:// to another machine only with trusted_network: true) is another EMHASS, or any solver serving the participant API, as one participant. A device left out is planned alone by EMHASS, on the main meter. The main meter's limits and a hybrid_inverter node on it holding just the PV and the battery also set EMHASS's own keys, so the default solver plans the same meter and inverter. Example: [{\"id\": \"inverter\", \"parent\": \"grid\", \"type\": \"hybrid_inverter\", \"max_import\": 4000, \"max_export\": 4000}, {\"id\": \"garage\", \"parent\": \"grid\", \"type\": \"panel\", \"max_import\": 7400, \"max_export\": 0}, {\"id\": \"pv\", \"parent\": \"inverter\"}, {\"id\": \"battery0\", \"parent\": \"inverter\"}, {\"id\": \"deferrable0\", \"parent\": \"garage\", \"group\": \"loads\"}, {\"id\": \"deferrable1\", \"parent\": \"garage\", \"group\": \"loads\"}]"
+          },
+          "participant_api": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "publish_prefix": {
+                "type": "string",
+                "pattern": "^[a-z0-9_]{0,32}$"
+              },
+              "key": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_]{0,31}$"
+              }
+            },
+            "title": "Serve this EMHASS to a coordinator",
+            "description": "Optional: serve this EMHASS's devices to a coordinator elsewhere (another EMHASS whose site names this one as a remote solver) over the participant API at /participant/v1/. Off when empty. An object: publish_prefix prefixes the sensors a committed plan is published to (so two EMHASS on one Home Assistant do not collide); key names it in the coordinator's log. Every call presents the participant_token secret."
           },
           "sensor_power_photovoltaics": {
             "type": "string",
@@ -587,16 +1033,20 @@
           "optimization_time_step": {
             "type": "integer",
             "default": 30,
+            "minimum": 1,
+            "maximum": 1440,
             "title": "Optimization steps per minute (timesteps)",
             "x-unit": "min",
-            "description": "The time step to resample retrieved data from hass. This parameter is given in minutes. It should not be defined too low or you will run into memory problems when defining the Linear Programming optimization. Defaults to 30 (unit: min)"
+            "description": "The time step to resample retrieved data from hass. This parameter is given in minutes. It should not be defined too low or you will run into memory problems when defining the Linear Programming optimization. Defaults to 30. A whole number from 1 to 1440. With the default typical load forecast (load_forecast_method typical) a run needs a step at which the 30-minute typical profile, resampled to the step, has a value at every forecast time; at any other step the run gets a 400. 20, 30 and 60 minutes run; 7, 45, 61, 90, 120 and 1440 minutes, for example, do not. Send load_power_forecast as a list at run time for those. A load_cost_forecast or prod_price_forecast given as a list (or read from a file) needs at least two time steps (delta_forecast_daily x 1440 / optimization_time_step), or the run gets a 400: a step of 1440 minutes with delta_forecast_daily 1 has one, and runs only with the other forecasts. (unit: min)"
           },
           "historic_days_to_retrieve": {
             "type": "integer",
             "default": 2,
+            "minimum": 0,
+            "maximum": 730,
             "title": "Historic days to retrieve",
             "x-unit": "days",
-            "description": "We will retrieve data from now to days_to_retrieve days. Defaults to 2 (unit: days)"
+            "description": "We will retrieve data from now to days_to_retrieve days. Defaults to 2. A whole number from 0 to 730. (unit: days)"
           },
           "load_negative": {
             "type": "boolean",
@@ -624,9 +1074,11 @@
           "delta_forecast_daily": {
             "type": "integer",
             "default": 1,
+            "minimum": 1,
+            "maximum": 5760,
             "title": "Number of forecasted days",
             "x-unit": "days",
-            "description": "The number of local calendar days covered by forecasted data; can be overridden at runtime via runtimeparams. Defaults to 1. This is not a fixed 24-hour duration: the timestep count follows the configured timezone (normally 24 hours, 23 across spring-forward and 25 across fall-back). If a nominal calendar-day endpoint falls in a skipped or repeated wall-clock interval, EMHASS resolves it deterministically using the timezone transition. For naive-mpc, the forecast window is extended automatically to cover a longer prediction_horizon, so this parameter usually need not be set manually for multi-day MPC runs. (unit: days)"
+            "description": "The number of local calendar days covered by forecasted data; can be overridden at runtime via runtimeparams. Defaults to 1. This is not a fixed 24-hour duration: the timestep count follows the configured timezone (normally 24 hours, 23 across spring-forward and 25 across fall-back). If a nominal calendar-day endpoint falls in a skipped or repeated wall-clock interval, EMHASS resolves it deterministically using the timezone transition. For naive-mpc, the forecast window is extended automatically to cover a longer prediction_horizon, so this parameter usually need not be set manually for multi-day MPC runs. A whole number from 1 to 5760; with optimization_time_step it may give at most 5760 time steps in all (days x 1440 / optimization_time_step), on a request and on a save. (unit: days)"
           },
           "load_forecast_method": {
             "type": "string",
@@ -649,63 +1101,30 @@
             "title": "ML forecaster weather covariate columns",
             "description": "Optional list of weather covariate columns to feed the 'mlforecaster' load forecast model as exogenous inputs, in addition to the always-present calendar features. Useful when the load is weather-dependent (e.g. a heat pump). Leave empty to disable (default). Supported values: temp_air, relative_humidity, cloud_cover, wind_speed, ghi, direct_radiation, diffuse_radiation, precipitation, heating_degree, cooling_degree. The values are sourced from the Open-Meteo weather forecast; heating_degree/cooling_degree are derived from the temperature."
           },
-          "set_total_pv_sell": {
-            "type": "boolean",
-            "default": false,
-            "title": "PV straight to grid",
-            "description": "Set this parameter to true to consider that all the PV power produced is injected to the grid. No direct self-consumption. The default is false, for a system with direct self-consumption."
-          },
-          "publish_deferrable_load_states": {
-            "type": "boolean",
-            "default": false,
-            "title": "Publish deferrable load command states",
-            "description": "When true, EMHASS additionally publishes one interpretable command sensor per deferrable load (sensor.p_deferrableN_state) whose state is 'on', 'off' or 'variable' for the current timestep, with the full optimized on/off/variable plan as a 'schedule' attribute. This lets automations act on a clear command instead of thresholding the power forecast themselves. Defaults to false."
-          },
           "num_threads": {
             "type": "integer",
             "default": 0,
+            "minimum": 0,
             "title": "Number of threads to use for the LP solver",
             "x-unit": "count",
-            "description": "Set the number of threads for the LP solver to use, when supported by the solver. Defaults to 0 (autodetect) (unit: count)"
+            "description": "Set the number of threads for the LP solver to use, when supported by the solver. Defaults to 0, which passes no thread count: HiGHS then uses its own default, about half the logical cores. A whole number from 0 to the number of cores of the machine EMHASS runs on, and at most 64. HiGHS sizes one thread pool per process at its first solve, so a later solve that sets a different count fails; 0 always runs. The memory a problem with binary variables takes grows with the threads; on a small machine, set it to 1 or 2. (unit: count)"
           },
           "lp_solver_timeout": {
             "type": "integer",
             "default": 45,
+            "maximum": 300,
             "title": "Linear programming solver timeout",
             "x-unit": "s",
-            "description": "Set the maximum time (in seconds) for the LP solver. Defaults to 45. (unit: s)"
+            "description": "Set the maximum time (in seconds) for the LP solver. Defaults to 45. A number above 0 and at most 300. (unit: s)"
           },
           "lp_solver_mip_rel_gap": {
             "type": "number",
             "default": 0.01,
+            "minimum": 0,
+            "maximum": 1,
             "title": "MIP relative gap tolerance",
             "x-unit": "fraction",
             "description": "For mixed-integer problems (with binary variables), the solver stops when the solution is within this percentage of optimal. Valid range: 0 to 1 (0% to 100%). Higher values (e.g., 0.05 = 5%) solve faster with minimal quality loss. Defaults to 0.01 (within 1% of optimal), which keeps deep-horizon problems from timing out without a published plan. Set to 0 for exact optimal. (unit: fraction)"
-          },
-          "weather_forecast_method": {
-            "type": "string",
-            "enum": [
-              "open-meteo",
-              "solcast",
-              "solar.forecast",
-              "csv"
-            ],
-            "default": "open-meteo",
-            "title": "Weather forecast method",
-            "description": "This will define the weather forecast method that will be used. options are 'open-meteo', 'Solcast', 'solar.forecast' (forecast.solar) and 'csv' to load a CSV file. When loading a CSV file this will be directly considered as the PV power forecast in Watts."
-          },
-          "weather_forecast_pv_quantile_bias": {
-            "type": "number",
-            "default": 0.0,
-            "title": "PV forecast conservative bias",
-            "description": "Blend factor that biases a central P50 PV forecast toward its conservative P10 (low) companion. 0 (default) uses P50, preserving existing behaviour. 1 uses P10. Intermediate values blend linearly: estimate = bias*P10 + (1-bias)*P50. With weather_forecast_method set to solcast, EMHASS uses Solcast pv_estimate/pv_estimate10. For caller-supplied forecasts, the same blend applies when pv_power_forecast_p10 is supplied alongside pv_power_forecast; without that companion the existing P50-only path is unchanged. Defaults to 0."
-          },
-          "open_meteo_cache_max_age": {
-            "type": "integer",
-            "default": 30,
-            "title": "Open-Meteo Cache Max Age",
-            "x-unit": "min",
-            "description": "The maximum age, in minutes, of the cached open-meteo json response, after which a new version will be fetched from Open-Meteo. Defaults to 30. (unit: min)"
           },
           "maximum_power_from_grid": {
             "type": "integer",
@@ -976,11 +1395,76 @@
             "x-unit": "¤/kWh",
             "description": "The paid price for energy injected to the grid from excess PV production in currency/kWh. (unit: ¤/kWh)"
           },
+          "capacity_cost_per_kw": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "number",
+                  "default": 0.0
+                }
+              }
+            ],
+            "title": "Capacity (demand) charge cost",
+            "x-unit": "¤/kW",
+            "description": "Cost in currency per kW applied once to the modelled capacity/demand peak. 0 (default) disables the feature. With capacity_charge_interval_timesteps=1 the peak is the highest eligible positive-import timestep; with N>1 it is the highest eligible completed tariff-interval average. Set this to the marginal billed cost of increasing the applicable peak by 1 kW. A list of two or more rates prices that many independent capacity/demand components in one optimisation (see docs/cookbook/tariff_demand_charge.md, issue #540). (unit: ¤/kW)"
+          },
+          "capacity_charge_interval_timesteps": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "default": 1
+                }
+              }
+            ],
+            "title": "Capacity charge tariff measurement interval",
+            "x-unit": "timesteps",
+            "description": "Number of native optimisation timesteps in one tariff demand-measurement interval. 1 (default) preserves per-timestep capacity charging; N>1 prices completed N-timestep average import. Example: 30-minute demand with a 5-minute optimisation step uses 6. Only effective when capacity_cost_per_kw > 0. If capacity_cost_per_kw is a list of K rates, this is a single shared value or a list of exactly K; any other length is rejected (see docs/cookbook/tariff_demand_charge.md, issue #540). (unit: timesteps)"
+          },
           "set_use_pv": {
             "type": "boolean",
             "default": false,
             "title": "Enable PV system",
             "description": "Set to True if we should consider an solar PV system. Defaults to False"
+          },
+          "weather_forecast_method": {
+            "type": "string",
+            "enum": [
+              "open-meteo",
+              "solcast",
+              "solar.forecast",
+              "csv"
+            ],
+            "default": "open-meteo",
+            "title": "Weather forecast method",
+            "description": "This will define the weather forecast method that will be used. options are 'open-meteo', 'Solcast', 'solar.forecast' (forecast.solar) and 'csv' to load a CSV file. When loading a CSV file this will be directly considered as the PV power forecast in Watts."
+          },
+          "weather_forecast_pv_quantile_bias": {
+            "type": "number",
+            "default": 0.0,
+            "title": "PV forecast conservative bias",
+            "description": "Blend factor that biases a central P50 PV forecast toward its conservative P10 (low) companion. 0 (default) uses P50, preserving existing behaviour. 1 uses P10. Intermediate values blend linearly: estimate = bias*P10 + (1-bias)*P50. With weather_forecast_method set to solcast, EMHASS uses Solcast pv_estimate/pv_estimate10. For caller-supplied forecasts, the same blend applies when pv_power_forecast_p10 is supplied alongside pv_power_forecast; without that companion the existing P50-only path is unchanged. Defaults to 0."
+          },
+          "open_meteo_cache_max_age": {
+            "type": "integer",
+            "default": 30,
+            "title": "Open-Meteo Cache Max Age",
+            "x-unit": "min",
+            "description": "The maximum age, in minutes, of the cached open-meteo json response, after which a new version will be fetched from Open-Meteo. Defaults to 30. (unit: min)"
+          },
+          "set_total_pv_sell": {
+            "type": "boolean",
+            "default": false,
+            "title": "PV straight to grid",
+            "description": "Set this parameter to true to consider that all the PV power produced is injected to the grid. No direct self-consumption. The default is false, for a system with direct self-consumption."
           },
           "set_use_adjusted_pv": {
             "type": "boolean",
@@ -1021,29 +1505,6 @@
             "title": "Adjusted PV model maximum age",
             "x-unit": "h",
             "description": "Maximum age in hours before the adjusted PV regression model is re-fitted. If the saved model is older than this value, a new model will be trained using fresh historical data. Set to 0 to force re-fitting on every call. Defaults to 24 hours (1 day). (unit: h)"
-          },
-          "set_use_battery_identification": {
-            "type": "boolean",
-            "default": false,
-            "title": "Use battery self-identification",
-            "description": "Opt-in, default off. When enabled, EMHASS learns the battery usable capacity and round-trip efficiency from Home Assistant history (signed battery power and measured state of charge) instead of relying only on the hand-entered values. It requires set_use_battery to be true and the sensor_power_battery and sensor_battery_state_of_charge sensors. In v1 this is advisory only: it never changes the configured battery values used by the optimizer. Defaults to false."
-          },
-          "battery_identification_trust_tier": {
-            "type": "string",
-            "enum": [
-              "observe",
-              "suggest"
-            ],
-            "default": "observe",
-            "title": "Battery identification trust tier",
-            "description": "Controls what battery self-identification does with its estimate. 'observe' (default) writes the estimate to a JSON file and the log only. 'suggest' additionally publishes two read-only Home Assistant sensors (identified capacity and round-trip efficiency) and logs a recommendation. Neither tier changes the configured battery values used by the optimizer. Defaults to 'observe'."
-          },
-          "battery_identification_model_max_age": {
-            "type": "integer",
-            "default": 24,
-            "title": "Battery identification model maximum age",
-            "x-unit": "h",
-            "description": "Maximum age in hours before the battery identification estimate is re-fitted from fresh Home Assistant history. If the saved result is older than this value, a new estimate is produced. Set to 0 to force re-fitting on every call. Defaults to 24 hours (1 day). (unit: h)"
           },
           "pv_module_model": {
             "type": "array",
@@ -1106,9 +1567,11 @@
           "number_of_deferrable_loads": {
             "type": "integer",
             "default": 2,
+            "minimum": 0,
+            "maximum": 100,
             "title": "Number of deferrable loads",
             "x-unit": "count",
-            "description": "Define the number of deferrable loads (appliances to shift) to consider. Defaults to 2. (unit: count)"
+            "description": "Define the number of deferrable loads (appliances to shift) to consider. Defaults to 2. At most 100. Each load and each battery in use counts against a budget of 100000 in all: (deferrable loads + batteries in use) x the time steps of one solve (prediction_horizon for naive-mpc-optim, else delta_forecast_daily x 1440 / optimization_time_step), on a request and on a save. A request that gives no more than the saved configuration gives over its own forecast grid is judged as the saved configuration is (warned, and refused over four times the budget); a naive-mpc-optim horizon is measured against that grid too. Per-load numbers (powers, hours, time steps, startup penalty, max cost, startups) must be finite and at most 1e15 in size, the powers not negative, the time steps and startups whole; each entry of the per-load flags true or false, or 1 or 0 (a request may also give the text true or false); a per-load number may not be true or false. A save that breaks one gets a 400 naming the key; a value saved before and sent back unchanged is kept. (unit: count)"
           },
           "nominal_power_of_deferrable_loads": {
             "type": "array",
@@ -1216,21 +1679,25 @@
             "type": "array",
             "items": {
               "type": "integer",
-              "default": 0
+              "default": 0,
+              "minimum": 0,
+              "maximum": 5760
             },
             "title": "Minimum ON-time for deferrable loads",
             "x-unit": "timesteps",
-            "description": "Per-load minimum number of consecutive optimization timesteps a load must stay ON once started (min-up-time / short-cycle protection). One integer per deferrable load. Set to 0 (default) to disable for that load -- default-off, exact no-op. 1 timestep = optimization_time_step minutes (e.g. 3 timesteps at 30-min resolution = 90 minutes minimum run). Intended primarily for treat_deferrable_load_as_semi_cont loads (heat pumps, AC, pumps) where the ON/OFF binary is tightly coupled to the full nominal power. For plain/continuous-power loads the constraint holds the binary state ON but the power level may be fractional. Composes cleanly with set_deferrable_max_startups (independent constraints). Note: when the minimum ON window cannot fit within the load's operating-window end, the solver simply does not start the load for that horizon rather than forcing infeasibility. (unit: timesteps)"
+            "description": "Per-load minimum number of consecutive optimization timesteps a load must stay ON once started (min-up-time / short-cycle protection). One integer per deferrable load. Set to 0 (default) to disable for that load -- default-off, exact no-op. 1 timestep = optimization_time_step minutes (e.g. 3 timesteps at 30-min resolution = 90 minutes minimum run). Intended primarily for treat_deferrable_load_as_semi_cont loads (heat pumps, AC, pumps) where the ON/OFF binary is tightly coupled to the full nominal power. For plain/continuous-power loads the constraint holds the binary state ON but the power level may be fractional. Composes cleanly with set_deferrable_max_startups (independent constraints). Note: when the minimum ON window cannot fit within the load's operating-window end, the solver simply does not start the load for that horizon rather than forcing infeasibility. Each entry is at most 5760. With def_minimum_off_time, at most 5000000 terms in all, on a request and on a save: for each load, the time steps of one solve x the smaller of its minimum time and those time steps (the constraints grow with both). The count is on the safe side: it takes in every load but a sequence one, also those the optimizer adds no minimum time constraints for (a load that is not semi-continuous and has no minimum power or startup penalty, and a single-constant load, which the relaxed retry after a failed solve builds them for), and it counts each step's window as a whole minimum time where the optimizer cuts the windows at the horizon end, so it can be up to twice the terms the solve has. A request that gives no more terms than the saved configuration gives over its own forecast grid is judged as the saved configuration is (warned, and refused over four times the bound); a naive-mpc-optim horizon is measured against that grid too. (unit: timesteps)"
           },
           "def_minimum_off_time": {
             "type": "array",
             "items": {
               "type": "integer",
-              "default": 0
+              "default": 0,
+              "minimum": 0,
+              "maximum": 5760
             },
             "title": "Minimum OFF-time for deferrable loads",
             "x-unit": "timesteps",
-            "description": "Per-load minimum number of consecutive optimization timesteps a load must stay OFF once it stops (min-down-time / short-cycle protection). One integer per deferrable load. Set to 0 (default) to disable for that load -- default-off, exact no-op. 1 timestep = optimization_time_step minutes (e.g. 3 timesteps at 30-min resolution = 90 minutes minimum off-time). Intended primarily for treat_deferrable_load_as_semi_cont loads (heat pumps, AC, compressors) where rapid ON-OFF-ON cycling causes wear or violates manufacturer limits. Composes cleanly with def_minimum_on_time and set_deferrable_max_startups (independent constraints). Note: when the minimum OFF window cannot fit within the remaining horizon, the solver simply defers the next start; the problem stays Optimal. Excludes single-constant and sequence loads (same gating as def_minimum_on_time). (unit: timesteps)"
+            "description": "Per-load minimum number of consecutive optimization timesteps a load must stay OFF once it stops (min-down-time / short-cycle protection). One integer per deferrable load. Set to 0 (default) to disable for that load -- default-off, exact no-op. 1 timestep = optimization_time_step minutes (e.g. 3 timesteps at 30-min resolution = 90 minutes minimum off-time). Intended primarily for treat_deferrable_load_as_semi_cont loads (heat pumps, AC, compressors) where rapid ON-OFF-ON cycling causes wear or violates manufacturer limits. Composes cleanly with def_minimum_on_time and set_deferrable_max_startups (independent constraints). Note: when the minimum OFF window cannot fit within the remaining horizon, the solver simply defers the next start; the problem stays Optimal. Excludes single-constant and sequence loads (same gating as def_minimum_on_time). Each entry is at most 5760. With def_minimum_on_time, at most 5000000 terms in all, on a request and on a save: for each load, the time steps of one solve x the smaller of its minimum time and those time steps (the constraints grow with both). The count is on the safe side: it takes in every load but a sequence one, also those the optimizer adds no minimum time constraints for (a load that is not semi-continuous and has no minimum power or startup penalty, and a single-constant load, which the relaxed retry after a failed solve builds them for), and it counts each step's window as a whole minimum time where the optimizer cuts the windows at the horizon end, so it can be up to twice the terms the solve has. A request that gives no more terms than the saved configuration gives over its own forecast grid is judged as the saved configuration is (warned, and refused over four times the bound); a naive-mpc-optim horizon is measured against that grid too. (unit: timesteps)"
           },
           "start_timesteps_of_each_deferrable_load": {
             "type": "array",
@@ -1252,6 +1719,12 @@
             "x-unit": "timesteps",
             "description": "The timestep before which each deferrable load should operate. The deferrable load is not allowed to operate after the specified time step. If a value of 0 (or negative) is provided, the deferrable load is allowed to operate in the complete optimization window) (unit: timesteps)"
           },
+          "publish_deferrable_load_states": {
+            "type": "boolean",
+            "default": false,
+            "title": "Publish deferrable load command states",
+            "description": "When true, EMHASS additionally publishes one interpretable command sensor per deferrable load (sensor.p_deferrableN_state) whose state is 'on', 'off' or 'variable' for the current timestep, with the full optimized on/off/variable plan as a 'schedule' attribute. This lets automations act on a clear command instead of thresholding the power forecast themselves. Defaults to false."
+          },
           "set_use_battery": {
             "type": "boolean",
             "default": false,
@@ -1265,7 +1738,30 @@
             "maximum": 100,
             "title": "Number of batteries",
             "x-unit": "count",
-            "description": "Define the number of physical batteries in the plant. Defaults to 1. When greater than 1, every per-battery array parameter below (capacity, power limits, efficiencies, SOC min/max/target, stress cost, weight_battery_charge/discharge, SOC deficit/surplus threshold/cost) accepts either a single scalar (broadcast to every battery) or a list of exactly this many entries. See docs/config.md for the full broadcast/nesting semantics. At most 100. (unit: count)"
+            "description": "Define the number of physical batteries in the plant. Defaults to 1. When greater than 1, every per-battery array parameter below (capacity, power limits, efficiencies, SOC min/max/target, stress cost, weight_battery_charge/discharge, SOC deficit/surplus threshold/cost) accepts either a single scalar (broadcast to every battery) or a list of exactly this many entries. See docs/config.md for the full broadcast/nesting semantics. At most 100. With set_use_battery, each load and each battery in use counts against a budget of 100000 in all: (deferrable loads + batteries in use) x the time steps of one solve (prediction_horizon for naive-mpc-optim, else delta_forecast_daily x 1440 / optimization_time_step), on a request and on a save. (unit: count)"
+          },
+          "set_use_battery_identification": {
+            "type": "boolean",
+            "default": false,
+            "title": "Use battery self-identification",
+            "description": "Opt-in, default off. When enabled, EMHASS learns the battery usable capacity and round-trip efficiency from Home Assistant history (signed battery power and measured state of charge) instead of relying only on the hand-entered values. It requires set_use_battery to be true and the sensor_power_battery and sensor_battery_state_of_charge sensors. In v1 this is advisory only: it never changes the configured battery values used by the optimizer. Defaults to false."
+          },
+          "battery_identification_trust_tier": {
+            "type": "string",
+            "enum": [
+              "observe",
+              "suggest"
+            ],
+            "default": "observe",
+            "title": "Battery identification trust tier",
+            "description": "Controls what battery self-identification does with its estimate. 'observe' (default) writes the estimate to a JSON file and the log only. 'suggest' additionally publishes two read-only Home Assistant sensors (identified capacity and round-trip efficiency) and logs a recommendation. Neither tier changes the configured battery values used by the optimizer. Defaults to 'observe'."
+          },
+          "battery_identification_model_max_age": {
+            "type": "integer",
+            "default": 24,
+            "title": "Battery identification model maximum age",
+            "x-unit": "h",
+            "description": "Maximum age in hours before the battery identification estimate is re-fitted from fresh Home Assistant history. If the saved result is older than this value, a new estimate is produced. Set to 0 to force re-fitting on every call. Defaults to 24 hours (1 day). (unit: h)"
           },
           "set_nocharge_from_grid": {
             "type": "boolean",
@@ -1593,40 +2089,6 @@
             "title": "Battery SOC final reward factor",
             "x-unit": "fraction",
             "description": "If nonzero, a reward for each kWh in the battery at the end of the optimization window exceeding the specified soc_final is given equal to the load_cost at the end of the window multiplied by this factor. If this parameter is left at zero, missing the final SOC is penalized equally in both directions. (unit: fraction)"
-          },
-          "capacity_cost_per_kw": {
-            "anyOf": [
-              {
-                "type": "number"
-              },
-              {
-                "type": "array",
-                "items": {
-                  "type": "number",
-                  "default": 0.0
-                }
-              }
-            ],
-            "title": "Capacity (demand) charge cost",
-            "x-unit": "¤/kW",
-            "description": "Cost in currency per kW applied once to the modelled capacity/demand peak. 0 (default) disables the feature. With capacity_charge_interval_timesteps=1 the peak is the highest eligible positive-import timestep; with N>1 it is the highest eligible completed tariff-interval average. Set this to the marginal billed cost of increasing the applicable peak by 1 kW. A list of two or more rates prices that many independent capacity/demand components in one optimisation (see docs/cookbook/tariff_demand_charge.md, issue #540). (unit: ¤/kW)"
-          },
-          "capacity_charge_interval_timesteps": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "array",
-                "items": {
-                  "type": "integer",
-                  "default": 1
-                }
-              }
-            ],
-            "title": "Capacity charge tariff measurement interval",
-            "x-unit": "timesteps",
-            "description": "Number of native optimisation timesteps in one tariff demand-measurement interval. 1 (default) preserves per-timestep capacity charging; N>1 prices completed N-timestep average import. Example: 30-minute demand with a 5-minute optimisation step uses 6. Only effective when capacity_cost_per_kw > 0. If capacity_cost_per_kw is a list of K rates, this is a single shared value or a list of exactly K; any other length is rejected (see docs/cookbook/tariff_demand_charge.md, issue #540). (unit: timesteps)"
           },
           "ignore_pv_feedback_during_curtailment": {
             "type": "boolean",
@@ -2042,6 +2504,11 @@
         "type": "http",
         "scheme": "bearer",
         "description": "The EMHASS API token, sent as `Authorization: Bearer <token>`."
+      },
+      "participantToken": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "The participant_token secret (participant API only)"
       }
     },
     "responses": {

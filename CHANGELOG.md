@@ -1,5 +1,115 @@
 # Changelog
 
+## 0.20.0 - 2026-12-06
+
+Version 0.20.0 focuses on **security hardening**, **resource bounds**, and **container isolation**, alongside behavior changes that may require configuration updates on existing deployments. Check the [published advisories](https://github.com/davidusb-geek/emhass/security/advisories) for full details.
+
+### Security
+- **Private data folder & signed state**: EMHASS now stores all generated state, results, logs, and models in its private `DATA_PATH` folder (`/data/` in Docker and the Home Assistant add-on) and treats `data_path` as read-only input when the two differ. `params.pkl` and `injection_dict.pkl` are replaced by `params.json` and `injection_dict.json` (mode `0600`), and ML/PV/weather `.pkl` files are authenticated with HMAC-SHA256 (`data_signing.key`). (@LesIT1)
+- **Browser `Host`, `Origin`, framing, and CSP guards**: Added `Content-Security-Policy`, `X-Frame-Options: SAMEORIGIN` / `frame-ancestors 'self'`, `Origin` checks on state-changing requests, and `Host` allowlisting (`EMHASS_ALLOWED_HOSTS`, `EMHASS_FRAME_ANCESTORS`). Plotly charts now render as SVG instead of `eval`-based WebGL traces. (@LesIT1)
+- **Bounded runtime and saved parameters**: Added `PARAM_BOUNDS` and per-solve memory/step budgets across `/set-config`, `/action/*`, `/get-json` (YAML anchors/aliases disabled), PV-bias, and thermal calibration payloads. (@LesIT1)
+- **Database credential binding & read timeouts**: `/set-config` now refuses changing InfluxDB/VictoriaMetrics host/port or downgrading SSL while credentials are stored, and enforces strict connect/read timeouts off the event loop. (@LesIT1)
+- **Bounded Home Assistant & Supervisor replies**: Enforced decompressed response size caps, connection/read timeouts, `no_attributes` history queries (with `aiohttp>=3.14.5`), and prioritized control-entity publishing within a 300 s budget. (@LesIT1)
+- **Malformed-request guard & log rotation**: Malformed HTTP/WebSocket targets and `Host` headers now return `400` before reaching Quart, default Gunicorn worker restarts by request count are disabled (`MAX_REQUESTS` remains opt-in), and `action_logs.txt` is automatically trimmed above 4 MiB. (@LesIT1)
+
+### Migration (action needed)
+- **Shared `data_path` layouts (`/share/emhass` in the HA add-on, or `--data` outside `DATA_PATH`)**: `data_path` is now input-only (for CSV inputs). Generated files (`opt_res_latest.csv`, `plan_latest.json`, `last_run.json`, `action_logs.txt`, `entities`, and `.pkl` models) are written only to `DATA_PATH` (`/data/`). Latest results are imported once on first start; **re-fit ML forecaster/regressor models once** after upgrading, and ensure `/data` is persisted in Docker so `data_signing.key` is kept across restarts.
+- **Home Assistant Webpage / iframe cards**: Framing from another origin or port (e.g., `:8123` framing `:5000`) is now blocked by default. Set `EMHASS_FRAME_ANCESTORS` (or the `emhass_frame_ancestors` add-on option) to allow your framing origin; Home Assistant Ingress continues to work without changes.
+- **Reverse proxies, Tailscale (`*.ts.net`), and custom domains**: When behind a proxy that rewrites `Host`/`Origin`, or when accessing EMHASS via non-local hostnames with API auth disabled, add the public hostname/origin to `EMHASS_ALLOWED_HOSTS` (or `emhass_allowed_hosts` in the add-on).
+- **`continual_publish`**: The background publish loop now starts only when `continual_publish: true` is enabled in the saved configuration; passing `"continual_publish": true` only in runtime parameters no longer starts it.
+- **Database settings & parameter limits**: Moving an InfluxDB/VictoriaMetrics host or disabling SSL while credentials are stored must be done in `config.json` (or by a Home Assistant admin via Ingress). Requests or saved configs exceeding `PARAM_BOUNDS` now return `400`.
+
+### Improvement
+- test: migrate Solcast and Forecast.Solar response mocks to HttpTestServer (@MMicieli)
+- test: migrate Solcast rooftop validation and weather cache tests off aioresponses (@MMicieli)
+- build(deps): bump actions/checkout from 4.4.0 to 7.0.1 (@dependabot[bot])
+- build(deps): bump actions/upload-artifact from 6.0.0 to 7.0.2 (@dependabot[bot])
+- build(deps): bump astral-sh/setup-uv from 5.4.2 to 10.4.0 (@dependabot[bot])
+- build(deps): bump actions/setup-python from 5.6.0 to 7.1.0 (@dependabot[bot])
+- build(deps): bump peter-evans/repository-dispatch from 3.0.0 to 4.0.1 (@dependabot[bot])
+- build(deps): bump github/codeql-action/analyze from 3.39.5 to 4.39.5 (@dependabot[bot])
+- build(deps): bump actions/download-artifact from 6.0.0 to 8.0.2 (@dependabot[bot])
+- build(deps): bump conda-incubator/setup-miniconda from 3.3.0 to 4.1.0 (@dependabot[bot])
+- build(deps): bump codecov/codecov-action from 5.5.5 to 7.1.1 (@dependabot[bot])
+- build(deps): bump SonarSource/sonarqube-scan-action from 7.2.1 to 8.5.1 (@dependabot[bot])
+- build(deps): bump google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml from 2.0.1 to 2.7.1 in the github-actions group (@dependabot[bot])
+- feat(docker): let the image run as a non-root user (@LesIT1)
+- ci: check the bundled CEC databases against a rebuild from their sources (@LesIT1)
+- chore: Pin CI actions to commit SHAs, trim workflow permissions, drop unused dependencies (@LesIT1)
+
+### Documentation
+- docs: clarify battery SOC defaults and target semantics (#1421) (@MMicieli)
+- docs: send battery SOC with an explicit unit and correct recovery guidance (@MMicieli)
+
+### Fix
+- fix: restore CI test matrix after state_files and signed model changes (@davidusb-geek)
+- fix: check the SoC sensor and rooftop ids, start continual_publish from the saved config (@LesIT1)
+- fix: private data folder, signed state, data_path as input only (@LesIT1)
+- fix: bound Home Assistant replies by size, time and shape (@LesIT1)
+- fix: check server names and origins, send framing and content policies (@LesIT1)
+- fix: bound the runtime and saved settings that size one run (@LesIT1)
+- fix: keep a stored database login with its server, and bound database reads (@LesIT1)
+- fix: return 400 for malformed requests that made Quart raise, and stop restarting the worker by request count by default (@LesIT1)
+- fix: keep lock and counter files in a temp folder of EMHASS's own account (@LesIT1)
+- fix(ci): enforce Sonar quality gates and document fork PR verification (#1401) (@MMicieli)
+
+## 0.19.0 - 2026-11-25
+
+Version 0.19.0 is a major release featuring a **modernized Web UI**, **native federated multi-site optimization**, and important **security hardening** improvements:
+
+- **Modernized Web UI**: A complete overhaul of the dashboard, action views, and configuration pages for a cleaner, more responsive experience. Also hopefully easier for new users on-boarding.
+- **Federated Coordinator & Participant API**: Native Dantzig-Wolfe coordinated optimization (`optimization_backend: dantzig_wolfe`), remote solver support, and the Participant API—complete with Home Assistant add-on secret configuration for multi-site deployments.
+- **Security Hardening**: Overal improve of code security and addressed SonarQube Cloud findings. Check the [published advisories](https://github.com/davidusb-geek/emhass/security/advisories) for mode detail.
+
+Many thanks to all contributors! Special mention to @ameetdesh, @LesIT1 and @MMicieli for the huge amount of work to make this possible!
+
+### Improvement
+- test: isolate ML DST recorder state between tests (Stage 4D-1) (@MMicieli)
+- test: replace the pickled HTTP response fixtures with JSON bodies (@LesIT1)
+- feat: Participant API: its secrets from the Home Assistant add-on's options (@ameetdesh)
+- feat: soft soc_floor with hold and battery_discharge_availability for naive-mpc-optim (#1348) (@LesIT1)
+- feat: extend deferrable_load_groups to batteries, weights, per-step limits and overlapping budgets (#1366) (@LesIT1)
+- test: Stage 4C-2 tighten exception-test assertions (S5778, S8714) (@MMicieli)
+- test: Stage 4C-1 — improve assertion clarity and specificity (@MMicieli)
+- test: Stage 4B (S8997) — isolate shared test state and fixtures (@MMicieli)
+- test: Stage 4A clarify NaN and cache-key stability assertions (@MMicieli)
+- feat: EMHASS webui modernization (@davidusb-geek)
+- test(forecast): cover #1287 Copenhagen Open-Meteo PV publishing across DST (@MMicieli)
+- feat: Remote solvers and the participant API, native (stacked on #1362) (@ameetdesh)
+- feat: hold short battery sensor silences at the last recorded state (#1073) (@LesIT1)
+- ci: parallelize isolated DST coverage tests (Stage 3D) (@MMicieli)
+- feat: Coordinated backend, native (optimization_backend: dantzig_wolfe) (@ameetdesh)
+
+### Documentation
+- docs: note that a hybrid inverter treats the PV forecast as DC (#1350) (@LesIT1)
+
+### Fix
+- fix: honour ssl_no_verify, log the listen address in use, match site names whole (@LesIT1)
+- fix(docker): let the container start without network access (@LesIT1)
+- Fix Docker run command --rm and --restart can be together in a run co… (@pgroene)
+- fix: Remove '--rm' flag from Docker run command (@pgroene)
+- fix: plan from the battery target when the SoC sensor cannot be asked (@draarivpatel-ui)
+- fix: log the runtime parameters as JSON (#468) (@kirill-morozov-n)
+- fix: use a reserved .invalid name for the example hass_url (@LesIT1)
+- fix: put every REST history day on one epoch-anchored grid (#1381) (@LesIT1)
+- fix: publish to one /api/states/ on a Core URL without a trailing slash (@LesIT1)
+- fix: use one Supervisor URL check on every REST path (#1403) (@LesIT1)
+- fix: align Open-Meteo weather and covariates by timestamp (#1353) (@MMicieli)
+- fix: keep websocket statistics gaps for battery identification only (#1360) (@LesIT1)
+- fix: count charge efficiency in the soc_target reach check (@LesIT1)
+- fix: stop serving a retained near-ceiling battery_id estimate after an agreement hold (#1294) (@LesIT1)
+- fix: read EMHASS_KEY for long-lived token (@anubhavlal07)
+- fix: sanitise dry-run API error logs (CWE-117) (@MMicieli)
+- fix: Addressing SonarQube Cloud issues (@davidusb-geek)
+- fix(security): remove configuration UI DOM-XSS sinks (@MMicieli)
+- fix(config UI): render parameter definition metadata as text (@MMicieli)
+- fix: honor max_thermal_power on a thermal_battery load, and let supply_temperature follow a per-step profile (@pawelmaliczak)
+- fix: do not warm-start HiGHS on an OptimizationCache hit (#1364) (@mathiasi)
+
+## 0.18.11 - 2026-11-18
+### Fix
+- Fix Home Assistant add-on ingress port (8099) and expose `emhass_api_token` configuration option
+
 ## 0.18.10 - 2026-11-17
 
 ### Security

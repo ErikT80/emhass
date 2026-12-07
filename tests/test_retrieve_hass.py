@@ -1,25 +1,36 @@
-import _pickle as cPickle
 import asyncio
-import bz2
 import copy
 import datetime
 import inspect
+import itertools
+import logging
 import os
 import pathlib
 import pickle
 import re
+import select
+import socket
+import struct
 import tempfile
+import threading
+import time
 import unittest
 import warnings
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
+from urllib.parse import parse_qs, urlparse
 
 import aiofiles
 import aiohttp
 import numpy as np
 import orjson
 import pandas as pd
+import time_machine
 
-from emhass import utils
+from emhass import retrieve_hass, utils
+from emhass.command_line import _retrieve_from_hass
 from emhass.retrieve_hass import RetrieveHass
 from emhass.utils import get_days_list, get_logger, get_yaml_parse
 from tests.aioresponses_compat import aioresponses
@@ -178,7 +189,9 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(self.retrieve_hass_conf, dict)
         self.assertIn("hass_url", self.retrieve_hass_conf.keys())
         if self.get_data_from_file:
-            self.assertEqual(self.retrieve_hass_conf["hass_url"], "https://myhass.duckdns.org/")
+            self.assertEqual(
+                self.retrieve_hass_conf["hass_url"], "https://homeassistant.invalid:8123/"
+            )
             self.assertEqual(str(self.retrieve_hass_conf["time_zone"]), "Europe/Paris")
 
     # Check yaml parse worked
@@ -212,15 +225,13 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
     # Test with html mock response
     async def test_get_data_mock(self):
         with aioresponses() as mocked:
-            test_data_path = emhass_conf["data_path"] / "test_response_get_data_get_method.pbz2"
+            test_data_path = emhass_conf["data_path"] / "test_response_get_data_get_method.json"
 
             async with aiofiles.open(test_data_path, "rb") as f:
-                compressed = await f.read()
-
-            data = bz2.decompress(compressed)
-            data = cPickle.loads(data)
-            data = orjson.loads(data.content)
-            days_list = get_days_list(1)
+                data = orjson.loads(await f.read())
+            # The two UTC days the fixture's rows fall in (2022-10-19 19:00 to
+            # 2022-10-20 18:55): rows dated outside a requested day are not used.
+            days_list = pd.date_range("2022-10-19", periods=2, freq="D", tz="UTC")
             var_list = [self.retrieve_hass_conf["sensor_power_load_no_var_loads"]]
             # with aioresponses() as mocked:
             get_url = self.retrieve_hass_conf["hass_url"]
@@ -706,6 +717,8 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
             database="fake-db",
             ssl=False,
             verify_ssl=False,
+            timeout=(5, 60),
+            retries=1,
             session=ANY,  # a session that does not follow redirects
         )
         self.assertEqual(mock_influx_client_class.call_args.kwargs["session"].max_redirects, 0)
@@ -1261,9 +1274,9 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
         """401, HTTP errors, network failures and invalid JSON return None and are logged."""
         cases = [
             ({"status": 401}, "401 Unauthorized"),
-            ({"status": 500, "body": b"boom"}, "query_range error 500"),
+            ({"status": 500, "body": b"boom"}, "query failed: unexpected reply"),
             ({"exc": aiohttp.ClientConnectionError("down")}, "Network error connecting"),
-            ({"body": b"not json"}, "Invalid JSON from VictoriaMetrics"),
+            ({"body": b"not json"}, "query failed: unexpected reply"),
         ]
         for kwargs, expected in cases:
             with self.subTest(expected=expected):
@@ -1914,6 +1927,275 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
         mock_get_ws.side_effect = None
         self.rh.use_websocket = False
 
+    # -- #1360: websocket statistics gaps for battery identification ----------------
+
+    _WS_A, _WS_B = "sensor.ws_power_a", "sensor.ws_power_b"
+
+    def _ws_gap_stats(self):
+        """
+        One day of 5-minute statistics for two sensors, as the HA websocket returns
+        them. Both have no rows 02:00-04:00 UTC and sensor B alone has none
+        10:00-11:00 UTC. Returns the statistics and, per sensor, the 30-minute
+        buckets (UTC) that hold no statistics row at all.
+        """
+        idx = pd.date_range("2024-01-01", periods=288, freq="5min", tz="UTC")
+        values = np.arange(288, dtype=float)
+        stats = {}
+        for entity_id, offset, holes in (
+            (self._WS_A, 0.0, [("02:00", "04:00")]),
+            (self._WS_B, 1000.0, [("02:00", "04:00"), ("10:00", "11:00")]),
+        ):
+            keep = np.ones(len(idx), dtype=bool)
+            for start, end in holes:
+                keep &= ~(
+                    (idx >= pd.Timestamp(f"2024-01-01 {start}", tz="UTC"))
+                    & (idx < pd.Timestamp(f"2024-01-01 {end}", tz="UTC"))
+                )
+            starts_ms = (idx[keep].as_unit("ns").asi8 // 1_000_000).tolist()
+            stats[entity_id] = [
+                {"start": ms, "mean": v + offset}
+                for ms, v in zip(starts_ms, values[keep], strict=True)
+            ]
+        common = ["2024-01-01 02:00", "2024-01-01 02:30", "2024-01-01 03:00", "2024-01-01 03:30"]
+        expected_nan = {
+            self._WS_A: common,
+            self._WS_B: common + ["2024-01-01 10:00", "2024-01-01 10:30"],
+        }
+        return stats, [self._WS_A, self._WS_B], expected_nan
+
+    def _legacy_ws_frame(self, stats, var_list):
+        """The websocket frame as built before #1360: resample, forward-fill, set freq."""
+        df = None
+        for entity_id in var_list:
+            rows = stats[entity_id]
+            entity_df = pd.DataFrame(
+                {
+                    "timestamp": pd.to_datetime([r["start"] for r in rows], unit="ms", utc=True),
+                    entity_id: [float(r["mean"]) for r in rows],
+                }
+            ).set_index("timestamp")
+            df = entity_df if df is None else df.join(entity_df, how="outer")
+        df.index = df.index.tz_convert(self.rh.time_zone)
+        df = df.sort_index().resample(self.rh.freq).mean().ffill()
+        return utils.set_df_index_freq(df)
+
+    def _assert_gaps_only_where_filled(self, gaps, filled, expected_nan):
+        """gaps differs from the filled frame only by NaN in the buckets with no rows."""
+        pd.testing.assert_index_equal(gaps.index, filled.index)
+        pd.testing.assert_index_equal(gaps.columns, filled.columns)
+        self.assertFalse(filled.isna().any().any(), "the filled frame should have no NaN")
+        utc = gaps.index.tz_convert("UTC")
+        for entity_id, buckets in expected_nan.items():
+            nan_at = [ts.strftime("%Y-%m-%d %H:%M") for ts in utc[gaps[entity_id].isna()]]
+            self.assertEqual(nan_at, buckets, entity_id)
+        pd.testing.assert_frame_equal(gaps.ffill(), filled)
+
+    async def _ws_get_data(self, stats, var_list, **kwargs):
+        """get_data on the websocket path with a fake client; REST must not be reached."""
+        days_list = pd.date_range(start="2024-01-01", periods=1, freq="D", tz="UTC")
+        client = MagicMock()
+        client.get_statistics = AsyncMock(return_value=stats)
+        self.rh.use_websocket = True
+        try:
+            with (
+                patch(
+                    "emhass.retrieve_hass.get_websocket_client",
+                    new=AsyncMock(return_value=client),
+                ),
+                patch.object(
+                    RetrieveHass, "_get_data_rest_api", new=AsyncMock(return_value=False)
+                ) as rest,
+            ):
+                success = await self.rh.get_data(days_list, var_list, **kwargs)
+        finally:
+            self.rh.use_websocket = False
+        rest.assert_not_called()
+        self.assertTrue(success)
+        return self.rh.df_final.copy()
+
+    def _no_forward_fill_kwargs(self):
+        """forward_fill=False, only when the converter has the parameter (so the tests also run, red, on base)."""
+        params = inspect.signature(self.rh._convert_statistics_to_dataframe).parameters
+        return {"forward_fill": False} if "forward_fill" in params else {}
+
+    def test_convert_statistics_without_forward_fill_keeps_gaps(self):
+        """C1 (#1360): forward_fill=False leaves every bucket with no rows as NaN."""
+        stats, var_list, expected_nan = self._ws_gap_stats()
+        kwargs = self._no_forward_fill_kwargs()
+        gaps = self.rh._convert_statistics_to_dataframe(stats, var_list, **kwargs)
+        filled = self.rh._convert_statistics_to_dataframe(stats, var_list)
+        self._assert_gaps_only_where_filled(gaps, filled, expected_nan)
+
+    def test_convert_statistics_default_is_unchanged(self):
+        """C2 (#1360): called as before, the converter still forward-fills, byte for byte."""
+        stats, var_list, _ = self._ws_gap_stats()
+        pd.testing.assert_frame_equal(
+            self.rh._convert_statistics_to_dataframe(stats, var_list),
+            self._legacy_ws_frame(stats, var_list),
+        )
+
+    def test_convert_statistics_without_forward_fill_short_time_step(self):
+        """
+        C3 (#1360): with a time step under 5 minutes, each statistics row still
+        covers its own 5-minute period, so only the real holes stay NaN. At 5
+        and 7 minutes nothing is held (the hold == 0 branch).
+        """
+        stats, var_list, _ = self._ws_gap_stats()
+        holes = {
+            self._WS_A: [("02:00", "04:00")],
+            self._WS_B: [("02:00", "04:00"), ("10:00", "11:00")],
+        }
+        kwargs = self._no_forward_fill_kwargs()
+        freq = self.rh.freq
+        try:
+            for minutes in (1, 2, 3, 4, 5, 7):
+                with self.subTest(minutes=minutes):
+                    self.rh.freq = pd.Timedelta(minutes=minutes)
+                    gaps = self.rh._convert_statistics_to_dataframe(stats, var_list, **kwargs)
+                    filled = self.rh._convert_statistics_to_dataframe(stats, var_list)
+                    utc = gaps.index.tz_convert("UTC")
+                    for entity_id, windows in holes.items():
+                        in_hole = np.zeros(len(utc), dtype=bool)
+                        for start, end in windows:
+                            in_hole |= (utc >= pd.Timestamp(f"2024-01-01 {start}", tz="UTC")) & (
+                                utc < pd.Timestamp(f"2024-01-01 {end}", tz="UTC")
+                            )
+                        is_nan = gaps[entity_id].isna().to_numpy()
+                        if minutes == 7:
+                            # A 7-minute bin can straddle the edge of a hole, so check
+                            # against the rows: a bin is NaN exactly when no row starts in it.
+                            rows = pd.to_datetime(
+                                [r["start"] for r in stats[entity_id]], unit="ms", utc=True
+                            )
+                            nxt = np.minimum(rows.searchsorted(utc), len(rows) - 1)
+                            has_row = (rows[nxt] >= utc) & (rows[nxt] < utc + self.rh.freq)
+                            np.testing.assert_array_equal(is_nan, ~has_row, err_msg=entity_id)
+                        else:
+                            np.testing.assert_array_equal(is_nan, in_hole, err_msg=entity_id)
+                        keep = ~in_hole & ~is_nan
+                        np.testing.assert_array_equal(
+                            gaps[entity_id].to_numpy()[keep], filled[entity_id].to_numpy()[keep]
+                        )
+        finally:
+            self.rh.freq = freq
+
+    # battery_id passes both flags (command_line._retrieve_from_hass).
+    _BATTERY_ID_FLAGS = {"keep_partial_days": True, "keep_websocket_gaps": True}
+
+    async def test_get_data_websocket_keep_websocket_gaps_keeps_gaps(self):
+        """G1 (#1360): battery_id's keep_websocket_gaps=True reaches the websocket path."""
+        stats, var_list, expected_nan = self._ws_gap_stats()
+        gaps = await self._ws_get_data(stats, var_list, **self._BATTERY_ID_FLAGS)
+        self._assert_gaps_only_where_filled(
+            gaps, self._legacy_ws_frame(stats, var_list), expected_nan
+        )
+
+    async def test_get_data_websocket_default_is_unchanged(self):
+        """G2 (#1360): every other websocket retrieval gets today's frame, byte for byte."""
+        stats, var_list, _ = self._ws_gap_stats()
+        df = await self._ws_get_data(stats, var_list)
+        pd.testing.assert_frame_equal(df, self._legacy_ws_frame(stats, var_list))
+
+    async def test_get_data_websocket_keep_websocket_gaps_does_not_leak(self):
+        """G3 (#1360): the flag applies to its own call only, not to later calls."""
+        stats, var_list, expected_nan = self._ws_gap_stats()
+        legacy = self._legacy_ws_frame(stats, var_list)
+        gaps = await self._ws_get_data(stats, var_list, **self._BATTERY_ID_FLAGS)
+        filled = await self._ws_get_data(stats, var_list)
+        pd.testing.assert_frame_equal(filled, legacy)
+        self._assert_gaps_only_where_filled(gaps, legacy, expected_nan)
+
+    async def test_get_data_websocket_keep_partial_days_alone_still_fills(self):
+        """
+        G4 (#1360): keep_partial_days=True on its own (thermal calibration sets it
+        for REST reasons, #1380) leaves the websocket frame forward-filled, byte
+        for byte as before.
+        """
+        stats, var_list, _ = self._ws_gap_stats()
+        df = await self._ws_get_data(stats, var_list, keep_partial_days=True)
+        pd.testing.assert_frame_equal(df, self._legacy_ws_frame(stats, var_list))
+
+    async def test_thermal_calibration_websocket_history_still_forward_fills(self):
+        """
+        T1 (#1360): _load_thermal_from_ha (#1380) also calls get_data with
+        keep_partial_days=True. Over the websocket it must still get the filled
+        frame: a temperature gap keeps its rows at the last value and a heater
+        power gap holds the last value, not 0 W.
+        """
+        stats2, _, _ = self._ws_gap_stats()
+        t_in, t_out, power = "sensor.ws_t_in", "sensor.ws_t_out", "sensor.ws_heater_power"
+        # Indoor and outdoor temperature miss 02:00-04:00, heater power misses
+        # 02:00-04:00 and 10:00-11:00.
+        stats = {t_in: stats2[self._WS_A], t_out: stats2[self._WS_A], power: stats2[self._WS_B]}
+        var_list = [t_in, t_out, power]
+        start = pd.Timestamp("2024-01-01 00:00", tz="UTC")
+        end = pd.Timestamp("2024-01-01 23:59", tz="UTC")
+        cfg = {
+            "dt_minutes": 30,
+            "dt_hours": 0.5,
+            "has_explicit_window": True,
+            "start_utc": start,
+            "end_utc": end,
+            "lookback_hours": 24,
+            "entity_t_in": t_in,
+            "entity_t_out": t_out,
+            "entity_power": power,
+        }
+        rh_conf = {
+            "hass_url": "http://ha.invalid:8123/",
+            "long_lived_token": "token",
+            "time_zone": self.rh.time_zone,
+            "use_websocket": True,
+        }
+        client = MagicMock()
+        client.get_statistics = AsyncMock(return_value=stats)
+        with (
+            patch("emhass.retrieve_hass.get_websocket_client", new=AsyncMock(return_value=client)),
+            patch.object(
+                RetrieveHass, "_get_data_rest_api", new=AsyncMock(return_value=False)
+            ) as rest,
+        ):
+            df = await utils._load_thermal_from_ha(emhass_conf, {}, rh_conf, cfg, logger)
+        rest.assert_not_called()
+
+        legacy = self._legacy_ws_frame(stats, var_list)
+        expected = pd.DataFrame(
+            {
+                "T_in": legacy[t_in],
+                "T_out": legacy[t_out],
+                "P_def": legacy[power].clip(lower=0.0),
+            },
+            index=legacy.index,
+        )
+        utc = expected.index.tz_convert("UTC")
+        expected = expected.loc[(utc >= start) & (utc <= end)]
+        self.assertEqual(len(df), 48, "rows in a websocket gap were dropped")
+        pd.testing.assert_frame_equal(df, expected, check_freq=False)
+        # The heater power gap is held at the last value, not read as 0 W.
+        held = df.loc[df.index.tz_convert("UTC") == pd.Timestamp("2024-01-01 10:00", tz="UTC")]
+        self.assertGreater(held["P_def"].iloc[0], 0.0)
+
+    async def test_retrieve_from_hass_keep_websocket_gaps_plumbing(self):
+        """G5 (#1360): _retrieve_from_hass sets keep_websocket_gaps for battery_id only."""
+        retrieve_hass_conf = dict(self.retrieve_hass_conf)
+        retrieve_hass_conf["historic_days_to_retrieve"] = 1
+        retrieve_hass_conf["sensor_power_battery"] = "sensor.power_battery"
+        retrieve_hass_conf["sensor_battery_state_of_charge"] = "sensor.battery_soc"
+        mock_rh = MagicMock()
+        mock_rh.get_data = AsyncMock(return_value=True)
+        for set_type, expected in (
+            ("battery_id", True),
+            ("perfect-optim", False),
+            ("naive-mpc-optim", False),
+        ):
+            with self.subTest(set_type=set_type):
+                mock_rh.get_data.reset_mock()
+                await _retrieve_from_hass(
+                    set_type, retrieve_hass_conf, {"set_use_pv": False}, mock_rh, logger
+                )
+                _, call_kwargs = mock_rh.get_data.call_args
+                self.assertIs(call_kwargs.get("keep_websocket_gaps", False), expected)
+
     async def test_get_data_rest_api_errors(self):
         days_list = pd.date_range(start="2024-01-01", periods=1, freq="D", tz="UTC")
         var_list = ["sensor.test"]
@@ -1951,7 +2233,9 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
         # Build URLs for each day
         base_url = self.retrieve_hass_conf["hass_url"] + "api/history/period/"
         urls = [
-            base_url + day.strftime("%Y-%m-%dT%H:%M:%SZ") + "?filter_entity_id=sensor.test_power"
+            base_url
+            + day.strftime("%Y-%m-%dT%H:%M:%SZ")
+            + "?filter_entity_id=sensor.test_power&no_attributes"
             for day in days_list
         ]
 
@@ -1996,7 +2280,9 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
 
         base_url = self.retrieve_hass_conf["hass_url"] + "api/history/period/"
         urls = [
-            base_url + day.strftime("%Y-%m-%dT%H:%M:%SZ") + "?filter_entity_id=sensor.test_power"
+            base_url
+            + day.strftime("%Y-%m-%dT%H:%M:%SZ")
+            + "?filter_entity_id=sensor.test_power&no_attributes"
             for day in days_list
         ]
 
@@ -2015,7 +2301,9 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
 
         base_url = self.retrieve_hass_conf["hass_url"] + "api/history/period/"
         urls = [
-            base_url + day.strftime("%Y-%m-%dT%H:%M:%SZ") + "?filter_entity_id=sensor.test_power"
+            base_url
+            + day.strftime("%Y-%m-%dT%H:%M:%SZ")
+            + "?filter_entity_id=sensor.test_power&no_attributes"
             for day in days_list
         ]
 
@@ -2047,7 +2335,9 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
 
     def _partial_day_url(self, day, var):
         base_url = self.retrieve_hass_conf["hass_url"] + "api/history/period/"
-        return base_url + day.strftime("%Y-%m-%dT%H:%M:%SZ") + f"?filter_entity_id={var}"
+        return (
+            base_url + day.strftime("%Y-%m-%dT%H:%M:%SZ") + f"?filter_entity_id={var}&no_attributes"
+        )
 
     async def test_get_data_rest_api_keep_partial_days_keeps_day(self):
         """T1 (#1061): with keep_partial_days on, a day with SOME variables present
@@ -2270,6 +2560,327 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
         mock_get_ws.side_effect = None
         self.rh.use_websocket = False
 
+    # --- #1073: staleness aux series for battery identification ----------------
+    @staticmethod
+    def _ha_rows(entity_id, rows):
+        """HA history payload for one (day, sensor) from (iso timestamp, state) pairs."""
+        return [
+            [
+                {
+                    "entity_id": entity_id,
+                    "state": state,
+                    "attributes": {},
+                    "last_changed": ts,
+                    "last_updated": ts,
+                }
+                for ts, state in rows
+            ]
+        ]
+
+    def _staleness_payloads(self):
+        """Two days of a battery power sensor plus a SoC sensor created mid-day.
+
+        Day 1 power: the start-of-day row HA carries into the period (00:00),
+        a real reading at 00:40, a reading then an ``unavailable`` row in the
+        01:00 bucket, nothing in 01:30, readings at 02:10 and 23:40.
+        Day 2 power: the carried row is ``unavailable``, a real reading at 00:50.
+        SoC first reports at 05:10 on day 1 (no carried row: it did not exist),
+        then once on day 2 at 00:00 exactly (a real change stamped at the start,
+        which HA cannot tell apart from the carried row) and at 00:40.
+        """
+        p, s = "sensor.batt_power", "sensor.batt_soc"
+        return (
+            p,
+            s,
+            {
+                ("2024-01-01", p): self._ha_rows(
+                    p,
+                    [
+                        ("2024-01-01T00:00:00+00:00", "500"),
+                        ("2024-01-01T00:40:00+00:00", "600"),
+                        ("2024-01-01T01:05:00+00:00", "700"),
+                        ("2024-01-01T01:20:00+00:00", "unavailable"),
+                        ("2024-01-01T02:10:00+00:00", "800"),
+                        ("2024-01-01T23:40:00+00:00", "1000"),
+                    ],
+                ),
+                ("2024-01-02", p): self._ha_rows(
+                    p,
+                    [
+                        ("2024-01-02T00:00:00+00:00", "unavailable"),
+                        ("2024-01-02T00:50:00+00:00", "1100"),
+                    ],
+                ),
+                ("2024-01-01", s): self._ha_rows(
+                    s,
+                    [("2024-01-01T05:10:00+00:00", "40"), ("2024-01-01T23:50:00+00:00", "45")],
+                ),
+                ("2024-01-02", s): self._ha_rows(
+                    s,
+                    [("2024-01-02T00:00:00+00:00", "46"), ("2024-01-02T00:40:00+00:00", "47")],
+                ),
+            },
+        )
+
+    async def _rest_with_payloads(self, payloads, **kwargs):
+        days_list = pd.date_range(start="2024-01-01", periods=2, freq="D", tz="UTC")
+        var_list = sorted({var for _, var in payloads})
+        with aioresponses() as mocked:
+            for (date, var), payload in payloads.items():
+                mocked.get(
+                    self._partial_day_url(pd.Timestamp(date, tz="UTC"), var),
+                    payload=payload,
+                    status=200,
+                    repeat=True,
+                )
+            ok = await self.rh.get_data(
+                days_list,
+                var_list,
+                minimal_response=False,
+                significant_changes_only=False,
+                **kwargs,
+            )
+        self.assertTrue(ok)
+        return self.rh.df_final.copy()
+
+    @staticmethod
+    def _staleness_kwargs(rh):
+        """The get_data keywords for a battery_id style retrieval."""
+        return {"keep_partial_days": True, "record_staleness": True}
+
+    async def test_record_staleness_records_last_real_state_and_marker_buckets(self):
+        """Only the flagged retrieval records anything."""
+        p, s, payloads = self._staleness_payloads()
+        await self._rest_with_payloads(payloads, **self._staleness_kwargs(self.rh))
+        last = getattr(self.rh, "bucket_last_state", {})
+        markers = getattr(self.rh, "marker_buckets", {})
+        self.assertIn(p, last)
+
+        def t(hhmm, day="2024-01-01"):
+            return pd.Timestamp(f"{day} {hhmm}", tz="UTC")
+
+        lp = last[p]
+        # The carried start-of-day row is no real reading: its bucket has none.
+        self.assertTrue(np.isnan(lp[t("00:00")]))
+        self.assertEqual(lp[t("00:30")], 600.0)
+        # Last REAL state of a bucket whose last row is a marker.
+        self.assertEqual(lp[t("01:00")], 700.0)
+        self.assertTrue(np.isnan(lp[t("01:30")]))
+        self.assertEqual(lp[t("02:00")], 800.0)
+        self.assertEqual(lp[t("23:30")], 1000.0)
+        self.assertTrue(np.isnan(lp[t("00:00", "2024-01-02")]))
+        self.assertEqual(lp[t("00:30", "2024-01-02")], 1100.0)
+        # The marker rows' buckets, the carried unavailable row included, and the
+        # observed 01:00 bucket that also holds one.
+        self.assertEqual(list(markers[p]), [t("01:00"), t("00:00", "2024-01-02")])
+        # SoC: a first row not stamped at the day start is a real reading; the
+        # first row stamped exactly at the start is treated as carried.
+        ls = last[s]
+        self.assertEqual(ls[t("05:00")], 40.0)
+        self.assertTrue(np.isnan(ls[t("00:00", "2024-01-02")]))
+        self.assertEqual(len(markers[s]), 0)
+        # Real readings per bucket: the carried row and marker rows do not count.
+        counts = getattr(self.rh, "bucket_row_count", {})
+        self.assertIn(p, counts)
+        cp = counts[p]
+        self.assertTrue(cp.index.equals(lp.index))
+        self.assertEqual(cp[t("00:00")], 0)
+        self.assertEqual(cp[t("00:30")], 1)
+        self.assertEqual(cp[t("01:00")], 1)
+        self.assertEqual(cp[t("01:30")], 0)
+        self.assertEqual(cp[t("00:00", "2024-01-02")], 0)
+        self.assertEqual(cp[t("00:30", "2024-01-02")], 1)
+        self.assertEqual(int(counts[s].sum()), 3)
+        # The aux sits on df_final's grid (UTC), like the frame it describes.
+        for series in last.values():
+            self.assertTrue(series.index.isin(self.rh.df_final.index).all())
+
+    async def test_record_staleness_counts_each_reading_once(self):
+        """Several readings in a
+        bucket are counted, rows sharing a timestamp (an attribute-only update)
+        once, and neither the carried start-of-day row nor a marker row counts."""
+        p = "sensor.batt_power"
+        payloads = {
+            ("2024-01-01", p): self._ha_rows(
+                p,
+                [
+                    ("2024-01-01T00:00:00+00:00", "500"),
+                    ("2024-01-01T00:05:00+00:00", "600"),
+                    ("2024-01-01T00:10:00+00:00", "650"),
+                    ("2024-01-01T00:10:00+00:00", "650"),
+                    ("2024-01-01T00:20:00+00:00", "unavailable"),
+                    ("2024-01-01T00:40:00+00:00", "700"),
+                    ("2024-01-01T23:40:00+00:00", "800"),
+                ],
+            ),
+            ("2024-01-02", p): self._ha_rows(
+                p,
+                [
+                    ("2024-01-02T00:00:00+00:00", "800"),
+                    ("2024-01-02T00:35:00+00:00", "900"),
+                    ("2024-01-02T23:40:00+00:00", "950"),
+                ],
+            ),
+        }
+        await self._rest_with_payloads(payloads, **self._staleness_kwargs(self.rh))
+        counts = getattr(self.rh, "bucket_row_count", {}).get(p)
+        self.assertIsNotNone(counts)
+        self.assertEqual(counts[pd.Timestamp("2024-01-01 00:00", tz="UTC")], 2)
+        self.assertEqual(counts[pd.Timestamp("2024-01-01 00:30", tz="UTC")], 1)
+        self.assertEqual(counts[pd.Timestamp("2024-01-02 00:00", tz="UTC")], 0)
+        self.assertEqual(counts[pd.Timestamp("2024-01-02 00:30", tz="UTC")], 1)
+        self.assertEqual(int(counts.sum()), 6)
+
+    async def test_record_staleness_keeps_aux_on_df_final_grid_for_non_divisor_step(self):
+        """Regression: with a step that does not divide a day (7 min), the aux must
+        keep to the labels df_final holds; when day 2 sat off day 1's grid (before
+        #1381 put every day on the epoch grid), the fill rejected the whole series,
+        day 1's eligible silence included."""
+        from emhass.battery_identification import apply_staleness_fill
+
+        p, s, load = "sensor.batt_power", "sensor.batt_soc", "sensor.load"
+
+        def rows(day, entries):
+            return [(f"{day}T{hhmm}:00+00:00", v) for hhmm, v in entries]
+
+        # Day 1 on the epoch 7-min grid (00:01, 00:08, ...): power reads twice in
+        # buckets 00:01, 00:08, 00:29 and 00:36 and is silent in 00:15 and 00:22;
+        # SoC and the load read in every bucket, so the silence is witnessed.
+        d1_power = [("00:01", "100"), ("00:03", "110"), ("00:08", "120"), ("00:10", "130")]
+        d1_power += [("00:29", "200"), ("00:31", "210"), ("00:36", "220"), ("00:38", "230")]
+        d1_soc = [(f"00:{m:02d}", str(50 + m)) for m in (1, 3, 8, 10, 15, 17, 22, 24, 29, 31)]
+        d1_soc += [("00:36", "90"), ("00:38", "91")]
+        d1_load = [(f"00:{m:02d}", "500") for m in (2, 9, 16, 23, 30, 37)]
+        payloads = {
+            ("2024-01-01", p): self._ha_rows(p, rows("2024-01-01", d1_power)),
+            ("2024-01-01", s): self._ha_rows(s, rows("2024-01-01", d1_soc)),
+            ("2024-01-01", load): self._ha_rows(load, rows("2024-01-01", d1_load)),
+        }
+        for var, value in ((p, "300"), (s, "60"), (load, "400")):
+            payloads[("2024-01-02", var)] = self._ha_rows(
+                var, rows("2024-01-02", [("00:20", value), ("00:40", value)])
+            )
+        self.rh.freq = pd.Timedelta(minutes=7)
+        await self._rest_with_payloads(payloads, **self._staleness_kwargs(self.rh))
+        final = self.rh.df_final
+        self.assertEqual(final.index.freq, pd.Timedelta(minutes=7))
+        for aux in (self.rh.bucket_last_state, self.rh.bucket_row_count):
+            for var in (p, s, load):
+                self.assertTrue(aux[var].index.isin(final.index).all(), var)
+        for markers in self.rh.marker_buckets.values():
+            self.assertTrue(markers.isin(final.index).all())
+        # Day 1's silence (buckets 00:15 and 00:22) is held at 130 W.
+        out = apply_staleness_fill(
+            final,
+            p,
+            s,
+            self.rh.bucket_last_state,
+            self.rh.marker_buckets,
+            self.rh.freq,
+            row_counts=self.rh.bucket_row_count,
+        )
+        t0 = pd.Timestamp("2024-01-01 00:00", tz="UTC")
+        held = out.loc[[t0 + pd.Timedelta(minutes=15), t0 + pd.Timedelta(minutes=22)], p]
+        self.assertEqual(list(held), [130.0, 130.0])
+
+    async def test_record_staleness_does_not_change_df_final(self):
+        """The flag only records aux: df_final is identical with and without it,
+        and a call without it leaves both attributes empty."""
+        _, _, payloads = self._staleness_payloads()
+        with_flag = await self._rest_with_payloads(payloads, **self._staleness_kwargs(self.rh))
+        without = await self._rest_with_payloads(payloads, keep_partial_days=True)
+        pd.testing.assert_frame_equal(with_flag, without)
+        self.assertEqual(getattr(self.rh, "bucket_last_state", {}), {})
+        self.assertEqual(getattr(self.rh, "bucket_row_count", {}), {})
+        self.assertEqual(getattr(self.rh, "marker_buckets", {}), {})
+
+    async def test_default_retrieval_byte_identical_with_and_without_record_staleness(self):
+        """Default-is-a-true-no-op: a non-battery_id retrieval (no keep_partial_days,
+        no record_staleness) gets the same df_final as the same retrieval with
+        record_staleness on."""
+        _, _, payloads = self._staleness_payloads()
+        default = await self._rest_with_payloads(payloads)
+        flagged = await self._rest_with_payloads(payloads, record_staleness=True)
+        self.assertTrue(default.equals(flagged))
+
+    async def test_staleness_aux_reset_on_every_get_data(self):
+        """An earlier REST call's aux never leaks into a later retrieval through
+        another backend (websocket here), so the consumer is a no-op there."""
+        _, _, payloads = self._staleness_payloads()
+        await self._rest_with_payloads(payloads, **self._staleness_kwargs(self.rh))
+        self.rh.use_websocket = True
+        try:
+            with patch.object(self.rh, "get_data_websocket", AsyncMock(return_value=True)):
+                ok = await self.rh.get_data(
+                    pd.date_range("2024-01-01", periods=1, freq="D", tz="UTC"),
+                    ["sensor.batt_power"],
+                    **self._staleness_kwargs(self.rh),
+                )
+        finally:
+            self.rh.use_websocket = False
+        self.assertTrue(ok)
+        self.assertEqual(getattr(self.rh, "bucket_last_state", {}), {})
+        self.assertEqual(getattr(self.rh, "bucket_row_count", {}), {})
+        self.assertEqual(getattr(self.rh, "marker_buckets", {}), {})
+
+    async def test_retrieve_from_hass_record_staleness_plumbing(self):
+        """_retrieve_from_hass asks for the aux only for battery_id."""
+        from emhass.command_line import _retrieve_from_hass
+
+        retrieve_hass_conf = dict(self.retrieve_hass_conf)
+        retrieve_hass_conf["historic_days_to_retrieve"] = 1
+        retrieve_hass_conf["sensor_power_battery"] = "sensor.power_battery"
+        retrieve_hass_conf["sensor_battery_state_of_charge"] = "sensor.battery_soc"
+        mock_rh = MagicMock()
+        mock_rh.get_data = AsyncMock(return_value=True)
+
+        await _retrieve_from_hass("battery_id", retrieve_hass_conf, {}, mock_rh, logger)
+        self.assertTrue(mock_rh.get_data.call_args.kwargs.get("record_staleness"))
+        for set_type in ("perfect-optim", "naive-mpc-optim", "adjust_pv", "dayahead-optim"):
+            mock_rh.get_data.reset_mock()
+            await _retrieve_from_hass(set_type, retrieve_hass_conf, {}, mock_rh, logger)
+            self.assertFalse(mock_rh.get_data.call_args.kwargs.get("record_staleness", False))
+
+    @patch("emhass.retrieve_hass.get_websocket_client", new_callable=AsyncMock)
+    @patch("emhass.retrieve_hass.RetrieveHass._get_data_rest_api")
+    async def test_get_data_websocket_fallback_threads_record_staleness(
+        self, mock_rest_fallback, mock_get_ws
+    ):
+        """When the websocket path fails and falls back to REST, record_staleness
+        reaches that fallback call too (like keep_partial_days)."""
+        days_list = pd.date_range(start="2024-01-01", periods=2, freq="D", tz="UTC")
+        self.rh.use_websocket = True
+        mock_get_ws.side_effect = Exception("Connection refused")
+        mock_rest_fallback.return_value = True
+        try:
+            success = await self.rh.get_data(
+                days_list, ["sensor.batt_power"], **self._staleness_kwargs(self.rh)
+            )
+        finally:
+            self.rh.use_websocket = False
+        self.assertTrue(success)
+        mock_rest_fallback.assert_called_once()
+        self.assertTrue(mock_rest_fallback.call_args.kwargs.get("record_staleness"))
+
+    async def test_websocket_retrieval_records_no_staleness_aux(self):
+        """#1360 boundary: the websocket statistics path has fixed-cadence rows and
+        no raw states, so it records no aux and the battery_id fill stays a no-op
+        there (its forward fill is #1360's subject, unchanged here)."""
+        self.rh.use_websocket = True
+        try:
+            with patch.object(self.rh, "get_data_websocket", AsyncMock(return_value=True)):
+                ok = await self.rh.get_data(
+                    pd.date_range("2024-01-01", periods=1, freq="D", tz="UTC"),
+                    ["sensor.batt_power", "sensor.batt_soc"],
+                    **self._staleness_kwargs(self.rh),
+                )
+        finally:
+            self.rh.use_websocket = False
+        self.assertTrue(ok)
+        self.assertEqual(getattr(self.rh, "bucket_last_state", None), {})
+        self.assertEqual(getattr(self.rh, "bucket_row_count", None), {})
+        self.assertEqual(getattr(self.rh, "marker_buckets", None), {})
+
     @patch("aiofiles.open")
     async def test_post_data_extended(self, mock_aio_open):
         self.rh.get_data_from_file = False
@@ -2321,50 +2932,36 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
         self.assertIn("unit_load_cost_forecasts", data["attributes"])
         self.assertTrue(response.ok)
 
-        # Test save_entities=True
-        # Save old path to restore later
+        # Test save_entities=True, in a folder of the test's own
         original_path = self.rh.emhass_conf["data_path"]
-        try:
-            self.rh.emhass_conf["data_path"] = pathlib.Path("/tmp")
-
-            # Mock os.path.isfile to return False (triggers new metadata file creation)
-            with patch("os.path.isfile", return_value=False):
-                # Mock pathlib.Path.mkdir to avoid file system errors, and
-                # os.replace since aiofiles.open is mocked (no real temp file is
-                # written for the atomic metadata commit to move into place).
-                with patch("pathlib.Path.mkdir"), patch("os.replace") as mock_replace:
-                    # FIX: Pass dont_post=True to bypass network failure and force response_ok=True
-                    # This ensures the save_entities logic block is actually reached
-                    response, data = await self.rh.post_data(
-                        data_df,
-                        idx,
-                        entity_id,
-                        "power",
-                        "W",
-                        "PV",
-                        "power",
-                        save_entities=True,
-                        dont_post=True,
-                    )
-                    # Both the entity data file and metadata.json are committed
-                    # atomically: each is os.replace'd from a temp file into
-                    # place (never an in-place write). Exactly two replaces, one
-                    # per file; the relative order is not significant.
-                    self.assertEqual(mock_replace.call_count, 2)
-                    replaced = {}
-                    for call in mock_replace.call_args_list:
-                        tmp_src, dest = call.args
-                        self.assertTrue(str(tmp_src).endswith(".tmp"))
-                        replaced[pathlib.Path(dest).name] = str(tmp_src)
-                    self.assertIn("metadata.json", replaced)
-                    self.assertIn(entity_id + ".json", replaced)
-        finally:
-            # Restore path to prevent polluting other tests
-            self.rh.emhass_conf["data_path"] = original_path
-
-        # Verify file write called (once for data, once for metadata)
-        self.assertTrue(mock_f.write.called)
-        self.assertGreaterEqual(mock_f.write.call_count, 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                self.rh.emhass_conf["data_path"] = pathlib.Path(tmp)
+                # FIX: Pass dont_post=True to bypass network failure and force response_ok=True
+                # This ensures the save_entities logic block is actually reached
+                response, data = await self.rh.post_data(
+                    data_df,
+                    idx,
+                    entity_id,
+                    "power",
+                    "W",
+                    "PV",
+                    "power",
+                    save_entities=True,
+                    dont_post=True,
+                )
+                # Both the entity data file and metadata.json are committed whole
+                # (a temp file moved into place); no temp file is left behind.
+                entities = pathlib.Path(tmp) / "entities"
+                names = sorted(p.name for p in entities.iterdir())
+                self.assertEqual(names, sorted(["metadata.json", entity_id + ".json"]))
+                metadata = orjson.loads((entities / "metadata.json").read_bytes())
+                self.assertEqual(metadata[entity_id]["friendly_name"], "PV")
+                self.assertIn("lowest_time_step", metadata)
+                self.assertTrue(orjson.loads((entities / (entity_id + ".json")).read_bytes()))
+            finally:
+                # Restore path to prevent polluting other tests
+                self.rh.emhass_conf["data_path"] = original_path
 
         # Test Error Handling (response_ok = False): the next POST gets a 503. post_data reports
         # 500 for any transport exception, so a 503 can only come from the mocked response.
@@ -2684,15 +3281,21 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
 
                     self.assertEqual(
                         set(request.kwargs),
-                        {"headers", "data", "ssl"},
+                        {"headers", "data", "ssl", "allow_redirects", "timeout"},
                     )
+                    # A redirect is not followed (it would carry the state elsewhere)
+                    self.assertIs(request.kwargs["allow_redirects"], False)
+                    # A bounded wait, not aiohttp's 300 s default
+                    self.assertLessEqual(request.kwargs["timeout"].total, 60)
 
-                    # Exact HTTP authentication and content type.
+                    # Exact HTTP authentication and content type, and an uncompressed
+                    # reply asked for
                     self.assertEqual(
                         request.kwargs["headers"],
                         {
                             "Authorization": "Bearer stage3c-test-token",
                             "content-type": "application/json",
+                            "Accept-Encoding": "identity",
                         },
                     )
 
@@ -2705,7 +3308,9 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
                         expected_payloads[number - 1],
                     )
 
-                self.assertEqual(mock_response.read.await_count, 3)
+                # The reply body is not read (only the status counts, so a large one
+                # costs nothing); the connection is closed when the context exits.
+                self.assertEqual(mock_response.read.await_count, 0)
                 self.assertEqual(mock_context.__aenter__.await_count, 3)
                 self.assertEqual(mock_context.__aexit__.await_count, 3)
 
@@ -2722,6 +3327,7 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
             mock_session = MagicMock()
             mock_response = AsyncMock()
             mock_response.ok = True
+            mock_response.status = 200
             mock_session.post.return_value.__aenter__.return_value = mock_response
             mock_get_session.return_value = mock_session
 
@@ -2886,6 +3492,1699 @@ class TestRetrieveHass(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(result)
         self.assertTrue(any("No valid authentication token found" in log for log in cm.output))
+
+
+class TestSupervisorUrlForms(unittest.IsolatedAsyncioTestCase):
+    """#1403: every REST path uses the Supervisor's own paths for any way of writing its
+    URL, and https://supervisor/core/api is not the Supervisor (its proxy is HTTP only)."""
+
+    SUPERVISOR_FORMS = (
+        "http://supervisor/core/api",
+        "http://supervisor/core/api/",
+        " HTTP://Supervisor/core/api/ ",
+    )
+    SUPERVISOR_API = "http://supervisor/core/api"
+    # Handled like any other Home Assistant URL
+    HTTPS_FORM = "https://supervisor/core/api/"
+
+    @staticmethod
+    def _rh(url):
+        return RetrieveHass(
+            url,
+            "llat",
+            pd.Timedelta(minutes=30),
+            datetime.UTC,
+            {},
+            emhass_conf,
+            logger,
+        )
+
+    @staticmethod
+    def _sent(mocked):
+        return [str(url) for (_, url), calls in mocked.requests.items() for _ in calls]
+
+    def _cases(self, path):
+        """(hass_url, expected URL) for a REST path written without its leading ``api/``."""
+        cases = [(url, f"{self.SUPERVISOR_API}/{path}") for url in self.SUPERVISOR_FORMS]
+        return [*cases, (self.HTTPS_FORM, f"{self.HTTPS_FORM}api/{path}")]
+
+    def test_only_the_http_form_uses_the_supervisor_api(self):
+        from emhass.retrieve_hass import _uses_supervisor_api
+
+        for url in self.SUPERVISOR_FORMS:
+            with self.subTest(url=url):
+                self.assertTrue(_uses_supervisor_api(url))
+        # An unset URL is defaulted by the caller first, never turned into "empty/states/..."
+        for url in (None, "", "empty", "https://supervisor/core/api", self.HTTPS_FORM):
+            with self.subTest(url=url):
+                self.assertFalse(_uses_supervisor_api(url))
+
+    async def test_get_ha_config(self):
+        for url, expected in self._cases("config"):
+            with self.subTest(url=url), aioresponses() as mocked:
+                rh = self._rh(url)
+                self.addAsyncCleanup(rh.close)
+                mocked.get(re.compile(r".*"), status=200, payload={}, repeat=True)
+                self.assertTrue(await rh.get_ha_config())
+                self.assertEqual(self._sent(mocked), [expected])
+
+    def test_history_url(self):
+        day = pd.Timestamp("2026-11-01", tz="UTC")
+        for url, expected in self._cases("history/period/2026-11-01T00:00:00Z"):
+            with self.subTest(url=url):
+                built = self._rh(url)._build_history_url(day, "sensor.x", "empty", False, False)
+                self.assertEqual(built, expected + "?filter_entity_id=sensor.x&no_attributes")
+
+    async def test_live_state(self):
+        for url, expected in self._cases("states/sensor.x"):
+            with self.subTest(url=url), aioresponses() as mocked:
+                rh = self._rh(url)
+                self.addAsyncCleanup(rh.close)
+                session = await rh._get_session()
+                mocked.get(re.compile(r".*"), status=200, payload={"state": "1"}, repeat=True)
+                live = await rh._fetch_live_state(session, "sensor.x", {})
+                self.assertEqual(live, {"state": "1"})
+                self.assertEqual(self._sent(mocked), [expected])
+
+    # Core URLs with and without the trailing slash: publishing gets one "/api/states/".
+    CORE_STATES = (
+        ("http://ha:8123", "http://ha:8123/api/states/sensor.x"),
+        ("http://ha:8123/", "http://ha:8123/api/states/sensor.x"),
+        ("https://ha.example.invalid/ha/", "https://ha.example.invalid/ha/api/states/sensor.x"),
+        ("https://supervisor/core/api", "https://supervisor/core/api/api/states/sensor.x"),
+    )
+
+    def _publish_cases(self):
+        return [*self._cases("states/sensor.x"), *self.CORE_STATES]
+
+    async def test_post_data(self):
+        data = pd.Series([1.0, 2.0], index=pd.date_range("2026-11-01", periods=2, freq="30min"))
+        data.name = "x"
+        for url, expected in self._publish_cases():
+            with self.subTest(url=url), aioresponses() as mocked:
+                rh = self._rh(url)
+                self.addAsyncCleanup(rh.close)
+                mocked.post(re.compile(r".*"), status=200, repeat=True)
+                await rh.post_data(data, 0, "sensor.x", "power", "W", "X", "power")
+                self.assertEqual(self._sent(mocked), [expected])
+
+    async def test_post_scalar_sensor(self):
+        for url, expected in self._publish_cases():
+            with self.subTest(url=url), aioresponses() as mocked:
+                rh = self._rh(url)
+                self.addAsyncCleanup(rh.close)
+                mocked.post(re.compile(r".*"), status=200, repeat=True)
+                self.assertTrue(await rh.post_scalar_sensor("sensor.x", 1, {}))
+                self.assertEqual(self._sent(mocked), [expected])
+
+
+class TestRestHistoryEpochGrid(unittest.IsolatedAsyncioTestCase):
+    """#1381: REST history keeps one grid when the time step does not divide a day."""
+
+    DAYS = pd.date_range("2024-01-01", periods=4, freq="D", tz="UTC")
+    LOAD, PV = "sensor.power_load", "sensor.power_pv"
+    NOW = datetime.datetime(2026, 2, 20, 10, 20, tzinfo=datetime.UTC)
+
+    @staticmethod
+    def _rh(freq):
+        return RetrieveHass(
+            "http://ha.invalid/",
+            "token",
+            pd.Timedelta(freq),
+            datetime.UTC,
+            {},
+            emhass_conf,
+            logger,
+        )
+
+    @staticmethod
+    def _rows(entries):
+        """HA history rows from (iso timestamp, state) pairs."""
+        return [{"state": state, "last_changed": ts} for ts, state in entries]
+
+    def _minute_payloads(self):
+        """One reading a minute for each day and sensor, on a curve that never repeats a day."""
+        payloads = {}
+        for day in self.DAYS:
+            stamps = pd.date_range(day, periods=1440, freq="min")
+            t = stamps.asi8 / 6e10
+            for var, base in ((self.LOAD, 1000.0), (self.PV, 3000.0)):
+                values = base + 500.0 * np.sin(2 * np.pi * t / 97.0) + (t % 13)
+                payloads[(day.date(), var)] = self._rows(
+                    (at.isoformat(), f"{value:.3f}") for at, value in zip(stamps, values)
+                )
+        return payloads
+
+    async def _get(self, rh, payloads, days=None, **kwargs):
+        async def fetch(_self, session, url, headers, var, day, is_first_day=False):
+            return payloads.get((pd.Timestamp(day).date(), var))
+
+        days = self.DAYS if days is None else days
+        var_list = sorted({var for _, var in payloads})
+        with patch.object(RetrieveHass, "_fetch_history_data", new=fetch):
+            ok = await rh.get_data(days, var_list, **kwargs)
+        self.assertTrue(ok)
+        return rh.df_final
+
+    @staticmethod
+    def _on_epoch_grid(index, freq):
+        return bool(((index - pd.Timestamp(0, tz="UTC")) % freq == pd.Timedelta(0)).all())
+
+    @staticmethod
+    def _series(rows):
+        index = pd.to_datetime([row["last_changed"] for row in rows], format="ISO8601")
+        return pd.Series([float(row["state"]) for row in rows], index=index).sort_index()
+
+    async def test_every_day_keeps_its_data_when_the_step_does_not_divide_a_day(self):
+        """At 7, 25 and 50 minutes every day comes back, and each bucket is the mean of
+        all the rows in it, the ones either side of midnight included."""
+        payloads = self._minute_payloads()
+        for minutes in (7, 25, 50):
+            with self.subTest(minutes=minutes):
+                rh = self._rh(f"{minutes}min")
+                df = await self._get(rh, payloads)
+                for day in self.DAYS:
+                    in_day = df[(df.index >= day) & (df.index < day + pd.Timedelta(days=1))]
+                    self.assertFalse(in_day.isna().any().any(), f"{day.date()} lost data")
+                self.assertEqual(df.index.freq, rh.freq)
+                self.assertTrue(self._on_epoch_grid(df.index, rh.freq))
+                expected = pd.DataFrame(
+                    {
+                        var: self._series(
+                            [row for (_, v), rows in payloads.items() if v == var for row in rows]
+                        )
+                        .resample(rh.freq, origin="epoch")
+                        .mean()
+                        for var in (self.LOAD, self.PV)
+                    }
+                )
+                pd.testing.assert_index_equal(df.index, expected.index, check_names=False)
+                np.testing.assert_allclose(
+                    df[[self.LOAD, self.PV]].to_numpy(), expected.to_numpy(), rtol=1e-12
+                )
+
+    async def test_a_step_that_divides_a_day_keeps_the_same_frame(self):
+        """Steps that divide a day put every UTC midnight on the epoch grid, so the frame
+        is exactly what resampling each day from its own midnight gives."""
+        payloads = self._minute_payloads()
+        for minutes in (5, 15, 30, 60, 120):
+            with self.subTest(minutes=minutes):
+                rh = self._rh(f"{minutes}min")
+                with patch.object(RetrieveHass, "_merge_straddling_buckets", create=True) as merge:
+                    df = await self._get(rh, payloads, record_staleness=True)
+                # Nothing to merge: each bucket comes from a single day.
+                merge.assert_not_called()
+                for var in (self.LOAD, self.PV):
+                    # Every row but the one stamped at each day start is a real reading.
+                    self.assertTrue(rh.bucket_row_count[var].index.is_unique)
+                    self.assertEqual(int(rh.bucket_row_count[var].sum()), 4 * 1439)
+                days = []
+                for day in self.DAYS:
+                    frames = []
+                    for var in sorted((self.LOAD, self.PV)):
+                        series = self._series(payloads[(day.date(), var)])
+                        series.index.name = "last_changed"
+                        frames.append(series.to_frame(var).resample(rh.freq).mean())
+                    days.append(pd.concat(frames, axis=1))
+                expected = utils.set_df_index_freq(pd.concat(days, axis=0))
+                pd.testing.assert_frame_equal(df, expected)
+
+    async def test_the_bucket_across_midnight_is_the_mean_of_all_its_rows(self):
+        """Each day's half of the straddling bucket is weighted by its rows; a sensor with
+        rows on one side only keeps that side's mean."""
+        rh = self._rh("7min")
+        days = self.DAYS[:2]
+        midnight = days[1]
+        straddle = midnight.floor(rh.freq)
+        self.assertEqual(midnight - straddle, pd.Timedelta(minutes=4))
+
+        def at(offset):
+            return (straddle + pd.Timedelta(offset)).isoformat()
+
+        payloads = {
+            (days[0].date(), self.LOAD): self._rows(
+                [
+                    (days[0].isoformat(), "50"),
+                    (at("30s"), "100"),
+                    (at("2min"), "200"),
+                    (at("210s"), "300"),
+                ]
+            ),
+            (days[1].date(), self.LOAD): self._rows(
+                [(midnight.isoformat(), "600"), (at("30min"), "700")]
+            ),
+            (days[0].date(), self.PV): self._rows(
+                [(days[0].isoformat(), "1"), ((days[0] + pd.Timedelta(hours=12)).isoformat(), "2")]
+            ),
+            (days[1].date(), self.PV): self._rows(
+                [(midnight.isoformat(), "10"), (at("5min"), "20")]
+            ),
+        }
+        df = await self._get(rh, payloads, days=days)
+        self.assertTrue(df.index.is_unique)
+        # (100 + 200 + 300 + 600) / 4, not day 1's half alone (200) or the halves' mean (400)
+        self.assertEqual(df[self.LOAD].get(straddle), 300.0)
+        self.assertEqual(df[self.PV].get(straddle), 15.0)
+
+    async def test_staleness_at_the_bucket_across_midnight(self):
+        """The later real reading is the bucket's last state and the readings add up; the
+        row HA carries in at the day start is no reading."""
+        days = self.DAYS[:2]
+        midnight = days[1]
+        for day2, last, count in (
+            ([("0s", "600"), ("90s", "650"), ("30min", "700")], 650.0, 3),
+            ([("0s", "600"), ("30min", "700")], 200.0, 2),
+        ):
+            with self.subTest(last=last):
+                rh = self._rh("7min")
+                straddle = midnight.floor(rh.freq)
+                payloads = {
+                    (days[0].date(), self.LOAD): self._rows(
+                        [
+                            (days[0].isoformat(), "50"),
+                            ((straddle + pd.Timedelta("30s")).isoformat(), "100"),
+                            ((straddle + pd.Timedelta("2min")).isoformat(), "200"),
+                        ]
+                    ),
+                    (days[1].date(), self.LOAD): self._rows(
+                        [((midnight + pd.Timedelta(o)).isoformat(), v) for o, v in day2]
+                    ),
+                }
+                await self._get(
+                    rh, payloads, days=days, keep_partial_days=True, record_staleness=True
+                )
+                states = rh.bucket_last_state[self.LOAD]
+                counts = rh.bucket_row_count[self.LOAD]
+                self.assertTrue(states.index.is_unique)
+                self.assertTrue(counts.index.is_unique)
+                self.assertEqual(states.get(straddle), last)
+                self.assertEqual(counts.get(straddle), count)
+
+    async def test_unavailable_half_of_the_bucket_across_midnight_with_a_reading(self):
+        """A straddling bucket with a reading on one side is observed, not unavailable,
+        whether day 1 has an unavailable row in it or its frame stops before it."""
+        days = pd.date_range("2026-02-19", periods=2, freq="D", tz="UTC")
+        midnight = days[1]
+        for day1_in_bucket in (True, False):
+            with self.subTest(day1_in_bucket=day1_in_bucket):
+                rh = self._rh("7min")
+                straddle = midnight.floor(rh.freq)
+                day1 = [
+                    (days[0].isoformat(), "500"),
+                    ((straddle - pd.Timedelta("10min")).isoformat(), "unavailable"),
+                ]
+                if day1_in_bucket:
+                    day1.append(((straddle + pd.Timedelta("1min")).isoformat(), "unavailable"))
+                payloads = {
+                    (days[0].date(), self.LOAD): self._rows(day1),
+                    (days[1].date(), self.LOAD): self._rows(
+                        [
+                            (midnight.isoformat(), "unavailable"),
+                            ((midnight + pd.Timedelta("1min")).isoformat(), "510"),
+                        ]
+                    ),
+                }
+                with (
+                    time_machine.travel(self.NOW, tick=False),
+                    patch.object(RetrieveHass, "_fetch_live_state", new=AsyncMock(return_value={})),
+                    patch.object(RetrieveHass, "_live_state_is_fresh", return_value=True),
+                ):
+                    df = await self._get(rh, payloads, days=days, hold_unchanged_tail=True)
+                self.assertEqual(df[self.LOAD].get(straddle), 510.0)
+                listed = rh.unavailable_buckets[self.LOAD]
+                self.assertIn(straddle - rh.freq, listed)
+                self.assertNotIn(straddle, listed)
+
+    def _process(self, rows, day, is_last_day, freq="7min", **kwargs):
+        rh = self._rh(freq)
+        with time_machine.travel(self.NOW, tick=False):
+            frame = rh._process_history_dataframe(
+                self._rows(rows),
+                self.LOAD,
+                pd.Timestamp(day, tz="UTC"),
+                False,
+                is_last_day,
+                **kwargs,
+            )
+        return rh, frame
+
+    def test_tail_hold_when_the_first_bucket_starts_before_midnight(self):
+        """The last day's only row is the state HA carries in at midnight, which sits in
+        a bucket that starts the day before; it is still held up to the running bucket."""
+        rh, frame = self._process(
+            [("2026-02-20T00:00:00+00:00", "520")],
+            "2026-02-20",
+            True,
+            hold_unchanged_tail=True,
+        )
+        running = pd.Timestamp(self.NOW).floor(rh.freq)
+        self.assertTrue(self._on_epoch_grid(frame.index, rh.freq))
+        self.assertEqual(frame.index[0], pd.Timestamp("2026-02-19 23:55", tz="UTC"))
+        self.assertEqual(frame.index[-1], running)
+        self.assertTrue((frame[self.LOAD] == 520.0).all())
+
+    def test_outage_at_the_end_of_a_past_day_covers_its_last_bucket(self):
+        """The day's last bucket is the one holding its last instant, even when that
+        bucket ends after midnight."""
+        found = []
+        rh, _ = self._process(
+            [("2026-02-19T00:00:00+00:00", "500"), ("2026-02-19T22:30:00+00:00", "unavailable")],
+            "2026-02-19",
+            False,
+            unavailable=found,
+        )
+        self.assertEqual(found[0][-1], pd.Timestamp("2026-02-19 23:55", tz="UTC"))
+        self.assertTrue(self._on_epoch_grid(found[0], rh.freq))
+
+    def test_outage_at_the_end_of_a_past_day_at_a_step_that_divides_a_day(self):
+        """At a step that divides a day the covered buckets are the same as before, in
+        the frame's own time unit."""
+        found = []
+        _, frame = self._process(
+            [("2026-02-19T00:00:00+00:00", "500"), ("2026-02-19T22:30:00+00:00", "unavailable")],
+            "2026-02-19",
+            False,
+            freq="60min",
+            unavailable=found,
+        )
+        expected = pd.date_range("2026-02-19 22:00", "2026-02-19 23:00", freq="60min", tz="UTC")
+        self.assertEqual(list(found[0]), list(expected))
+        self.assertEqual(found[0].dtype, frame.index.dtype)
+
+
+class TestSslNoVerify(unittest.IsolatedAsyncioTestCase):
+    """ssl_no_verify, saved in the configuration, reaches the Home Assistant calls."""
+
+    async def build(self, ssl_no_verify=None):
+        environ = self.enterContext(patch.dict(os.environ))
+        for name in ("EMHASS_URL", "SUPERVISOR_TOKEN", "TIME_ZONE"):
+            environ.pop(name, None)
+        config = await utils.build_config(emhass_conf, logger, emhass_conf["defaults_path"])
+        if ssl_no_verify is not None:
+            config["ssl_no_verify"] = ssl_no_verify
+        _, secrets = await utils.build_secrets(emhass_conf, logger, no_response=True)
+        params = await utils.build_params(emhass_conf, secrets, config, logger)
+        return RetrieveHass(
+            "https://ha.invalid:8123/", "token", 30, "UTC", params, emhass_conf, logger
+        )
+
+    async def test_default_verifies(self):
+        self.assertIsNone((await self.build()).ssl_verify)
+        self.assertIsNone((await self.build(False)).ssl_verify)
+        # only a real true turns it off, not text such as "false"
+        self.assertIsNone((await self.build("false")).ssl_verify)
+
+    async def test_set_in_the_configuration_turns_verification_off(self):
+        with self.assertLogs(logger, level="WARNING") as cm:
+            rh = await self.build(True)
+        self.assertIs(rh.ssl_verify, False)
+        self.assertTrue(any("SSL verification is disabled" in m for m in cm.output))
+
+    async def test_requests_are_sent_with_it(self):
+        rh = await self.build(True)
+        self.addAsyncCleanup(rh.close)
+        with aioresponses() as mocked:
+            mocked.get("https://ha.invalid:8123/api/config", payload={"time_zone": "UTC"})
+            await rh.get_ha_config()
+            (call,) = mocked.requests.values()
+        self.assertIs(call[0].kwargs.get("ssl"), False)
+
+
+class _SilentServer:
+    """Accepts TCP connections on 127.0.0.1 and never answers. Each connection is closed
+    after ``hold_s``, so a client with no timeout of its own still finishes."""
+
+    def __init__(self, hold_s: float):
+        self.hold_s = hold_s
+        self.accepted = 0
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(16)
+        self._sock.settimeout(0.05)
+        self.port = self._sock.getsockname()[1]
+        self._open = []
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+                self.accepted += 1
+                self._open.append((time.monotonic() + self.hold_s, conn))
+            except TimeoutError:
+                pass
+            now = time.monotonic()
+            for item in [item for item in self._open if item[0] <= now]:
+                item[1].close()
+                self._open.remove(item)
+
+    def close(self):
+        self._stop.set()
+        self._thread.join()
+        for _, conn in self._open:
+            conn.close()
+        self._sock.close()
+
+
+class _TrickleServer:
+    """Answers the first connection on 127.0.0.1 with a reply that never ends: one header
+    byte every 0.5 s, inside any read timeout, for up to ``seconds``. Over TLS when given
+    a server ``tls`` context. Records the request and whether the client shut the
+    connection."""
+
+    # The reply's start: by default its headers never end. A complete head that ends the
+    # connection (Connection: close) is closed by http.client before its body is read.
+    HEADER_TRICKLE = b"HTTP/1.1 204 No Content\r\nX-Influxdb-Version: 1.8\r\nX-Pad: "
+    BODY_TRICKLE = (
+        b"HTTP/1.1 200 OK\r\nX-Influxdb-Version: 1.8\r\nContent-Type: text/plain\r\n"
+        b"Content-Length: 100000\r\nConnection: close\r\n\r\n"
+    )
+
+    def __init__(self, seconds: float, tls=None, head=HEADER_TRICKLE):
+        self.seconds = seconds
+        self.tls = tls
+        self.head = head
+        self.request = b""
+        self.answering = threading.Event()
+        self.client_closed = threading.Event()
+        self._stop = threading.Event()
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(4)
+        self._sock.settimeout(0.05)
+        self.port = self._sock.getsockname()[1]
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+                break
+            except TimeoutError:
+                continue
+        else:
+            return
+        conn.settimeout(2)
+        if self.tls is not None:
+            try:
+                conn = self.tls.wrap_socket(conn, server_side=True)
+            except OSError:
+                conn.close()
+                return
+        with conn:
+            self.request = conn.recv(4096)
+            conn.sendall(self.head)
+            self.answering.set()
+            end = time.monotonic() + self.seconds
+            while time.monotonic() < end and not self._stop.is_set():
+                readable, _, _ = select.select([conn], [], [], 0.5)
+                try:
+                    if readable and not conn.recv(1):
+                        self.client_closed.set()
+                        return
+                    conn.sendall(b"a")
+                except OSError:
+                    self.client_closed.set()
+                    return
+
+    def close(self):
+        self._stop.set()
+        self._thread.join(timeout=5)
+        self._sock.close()
+
+
+def _selected_measurement(query: str) -> str:
+    """The measurement a SELECT built by _build_influx_query_for_measurement reads."""
+    source = query.split("FROM", 1)[1].split("WHERE", 1)[0].strip()
+    return source.rsplit('"."', 1)[-1].strip('"')
+
+
+class _InfluxStandin:
+    """An InfluxDB 1.x stand-in on 127.0.0.1: SHOW MEASUREMENTS lists ``measurements``,
+    SHOW TAG VALUES FROM a measurement lists the entities ``entity_in`` gives it, and a
+    SELECT for an entity returns its ``points``, from any measurement, or with
+    ``by_measurement`` only from one ``entity_in`` lists it in. A query holding a key of
+    ``slow`` waits that many seconds first; one holding a key of ``faults`` gets that
+    reply instead (see FAULTS). With ``close`` every reply ends its connection."""
+
+    # How a loaded server, or a proxy in front of it, can answer a query
+    FAULTS = {
+        "http400": (400, b'{"error":"error parsing query"}', "application/json"),
+        "http403": (403, b'{"error":"error authorizing query"}', "application/json"),
+        # Not now, rather than never: a proxy's request timeout, a rate limit
+        "http408": (408, b"<html>408 Request Time-out</html>", "text/html"),
+        "http429": (
+            429,
+            b'{"code":"too many requests","message":"rate limited"}',
+            "application/json",
+        ),
+        "http500": (500, b'{"error":"timeout"}', "application/json"),
+        "http504": (504, b"<html>504 Gateway Time-out</html>", "text/html"),
+        "query timeout": (
+            200,
+            b'{"results":[{"statement_id":0,"error":"query-timeout limit exceeded"}]}',
+            "application/json",
+        ),
+        "max queries": (
+            200,
+            b'{"results":[{"statement_id":0,'
+            b'"error":"max-concurrent-queries limit exceeded(20, 20)"}]}',
+            "application/json",
+        ),
+        # A 200 cut off part way with no Content-Length: it ends with the connection
+        "cut, no length": (200, None, "application/json"),
+    }
+
+    def __init__(
+        self,
+        measurements=(),
+        entity_in=None,
+        slow=None,
+        points=None,
+        close=False,
+        faults=None,
+        by_measurement=False,
+    ):
+        self.queries = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def _send(self, code, body=b""):
+                self.send_response(code)
+                self.send_header("X-Influxdb-Version", "1.8.10")
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                if close:
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _fault(self, query, code, body, content_type):
+                if body is None:
+                    whole = orjson.dumps({"results": [{"statement_id": 0, **self._result(query)}]})
+                    self.send_response(code)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(whole[: len(whole) // 2])
+                    self.close_connection = True
+                    return
+                self.send_response(code)
+                self.send_header("X-Influxdb-Version", "1.8.10")
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _result(self, query):
+                if query.startswith("SHOW MEASUREMENTS"):
+                    values = [[m] for m in measurements]
+                    return {
+                        "series": [{"name": "measurements", "columns": ["name"], "values": values}]
+                    }
+                if query.startswith("SHOW TAG VALUES"):
+                    measurement = query.split('FROM "', 1)[1].split('"', 1)[0]
+                    values = [["entity_id", e] for e in (entity_in or {}).get(measurement, [])]
+                    if values:
+                        return {
+                            "series": [
+                                {"name": measurement, "columns": ["key", "value"], "values": values}
+                            ]
+                        }
+                if "SELECT" in query:
+                    entity = query.split('"entity_id"=\'', 1)[1].split("'", 1)[0]
+                    held = (entity_in or {}).get(_selected_measurement(query), [])
+                    if (points or {}).get(entity) and (not by_measurement or entity in held):
+                        return {
+                            "series": [
+                                {
+                                    "name": "x",
+                                    "columns": ["time", "mean_value"],
+                                    "values": points[entity],
+                                }
+                            ]
+                        }
+                return {}
+
+            def do_GET(self):
+                try:
+                    if self.path.startswith("/ping"):
+                        return self._send(204)
+                    query = parse_qs(urlparse(self.path).query).get("q", [""])[0]
+                    outer.queries.append(query)
+                    for key, seconds in (slow or {}).items():
+                        if key in query:
+                            time.sleep(seconds)
+                    for key, fault in (faults or {}).items():
+                        if key in query:
+                            return self._fault(query, *outer.FAULTS[fault])
+                    body = {"results": [{"statement_id": 0, **self._result(query)}]}
+                    self._send(200, orjson.dumps(body))
+                except OSError:
+                    # The client gave up on a slow reply
+                    self.close_connection = True
+
+            do_POST = do_GET
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server.daemon_threads = True
+        self.port = self._server.server_address[1]
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+
+    def stop(self):
+        self._server.shutdown()
+        self._server.server_close()
+
+
+class TestDatabaseReadLimits(unittest.IsolatedAsyncioTestCase):
+    """A database server that is slow or never answers cannot hold the event loop or a
+    read open (finding 6). Only 127.0.0.1 is contacted."""
+
+    DAYS = pd.date_range(start="2026-11-01", periods=1, freq="D", tz="UTC")
+
+    def setUp(self):
+        # Loaded before any timed window, so the first import does not count in it
+        import influxdb  # noqa: F401
+        import requests  # noqa: F401
+
+    @staticmethod
+    def _rh(retrieve_hass_conf):
+        return RetrieveHass(
+            "http://127.0.0.1:1/",
+            "token",
+            pd.Timedelta(minutes=30),
+            datetime.UTC,
+            {"retrieve_hass_conf": retrieve_hass_conf},
+            emhass_conf,
+            logger,
+        )
+
+    def _influx_rh(self, port):
+        return self._rh({"use_influxdb": True, "influxdb_host": "127.0.0.1", "influxdb_port": port})
+
+    def _short_limits(self, timeout_s=(0.3, 0.3), deadline_s=30):
+        # create=True: the same test runs against a build without these constants
+        for name, value in (
+            ("INFLUXDB_TIMEOUT_S", timeout_s),
+            ("INFLUXDB_READ_DEADLINE_S", deadline_s),
+            ("INFLUXDB_DEADLINE_MARGIN_S", 0.3),
+            ("INFLUXDB_CUT_GRACE_S", 1),
+            ("VM_CLIENT_TIMEOUT", aiohttp.ClientTimeout(total=0.5)),
+        ):
+            self.enterContext(patch.object(retrieve_hass, name, value, create=True))
+
+    async def test_a_silent_influxdb_server_leaves_the_event_loop_free(self):
+        self._short_limits(timeout_s=(0.5, 0.5))
+        server = _SilentServer(hold_s=1.5)
+        self.addCleanup(server.close)
+        ticks = []
+
+        async def ticker():
+            while True:
+                ticks.append(time.monotonic())
+                await asyncio.sleep(0.02)
+
+        task = asyncio.create_task(ticker())
+        try:
+            self.assertFalse(await self._influx_rh(server.port).get_data(self.DAYS, ["sensor.x"]))
+        finally:
+            task.cancel()
+        # The loop kept running other work while the read waited, with no long stall
+        self.assertGreaterEqual(len(ticks), 5)
+        self.assertLess(max(b - a for a, b in itertools.pairwise(ticks)), 0.25)
+
+    async def test_the_request_timeout_ends_an_influxdb_read(self):
+        self._short_limits()
+        server = _SilentServer(hold_s=2)
+        self.addCleanup(server.close)
+        start = time.monotonic()
+        with self.assertLogs(logger, level="ERROR") as cm:
+            self.assertFalse(await self._influx_rh(server.port).get_data(self.DAYS, ["sensor.x"]))
+        self.assertLess(time.monotonic() - start, 1.5)
+        self.assertEqual(server.accepted, 1)  # one attempt, no retries
+        self.assertTrue(any("could not reach the configured InfluxDB" in x for x in cm.output))
+
+    async def test_the_overall_deadline_ends_an_influxdb_read(self):
+        # Every query answers, slowly, inside the request timeout; the read as a whole
+        # must still stop at the deadline
+        requests_seen = []
+
+        class SlowInflux(BaseHTTPRequestHandler):
+            def _reply(self):
+                requests_seen.append(self.path)
+                if self.path.startswith("/ping"):
+                    self.send_response(204)
+                    self.send_header("X-Influxdb-Version", "1.8")
+                    self.end_headers()
+                    return
+                time.sleep(0.25)
+                query = parse_qs(urlparse(self.path).query).get("q", [""])[0]
+                result = {"statement_id": 0}
+                if query == "SHOW MEASUREMENTS":
+                    result["series"] = [
+                        {"name": "measurements", "columns": ["name"], "values": [["W"]]}
+                    ]
+                body = orjson.dumps({"results": [result]})
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_GET = do_POST = _reply
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), SlowInflux)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self._short_limits(timeout_s=(1, 1), deadline_s=0.6)
+        sensors = [f"sensor.s{i}" for i in range(4)]
+        start = time.monotonic()
+        with self.assertLogs(logger, level="ERROR") as cm:
+            ok = await self._influx_rh(server.server_port).get_data(self.DAYS, sensors)
+        self.assertFalse(ok)
+        self.assertLess(time.monotonic() - start, 1.5)
+        self.assertTrue(any("InfluxDB read stopped" in x for x in cm.output))
+        # 4 sensors take 12 slow queries; the deadline stopped it after a few
+        self.assertLessEqual(len(requests_seen), 5)
+
+    async def test_a_trickling_influxdb_reply_is_cut_at_the_deadline(self):
+        # A byte every 0.5 s never trips the 1 s read timeout, so only the deadline can
+        # end this read: the action returns and the connection is shut
+        self._short_limits(timeout_s=(1, 1), deadline_s=1)
+        server = _TrickleServer(seconds=8)
+        self.addCleanup(server.close)
+        start = time.monotonic()
+        with self.assertLogs(logger, level="ERROR") as cm:
+            self.assertFalse(await self._influx_rh(server.port).get_data(self.DAYS, ["sensor.x"]))
+        took = time.monotonic() - start
+        self.assertTrue(server.answering.is_set())
+        self.assertLess(took, 3.5)
+        self.assertTrue(any("InfluxDB read stopped" in x for x in cm.output))
+        # The client shut the connection, long before the reply would have ended
+        self.assertTrue(server.client_closed.wait(2))
+
+    async def test_a_stuck_influxdb_read_does_not_hold_up_to_thread(self):
+        # One thread for asyncio.to_thread, as on a small machine with every thread busy:
+        # an InfluxDB read stuck on a slow server must not be using it
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
+        self._short_limits(timeout_s=(1, 1), deadline_s=30)
+        server = _TrickleServer(seconds=8)
+        self.addCleanup(server.close)
+        read = asyncio.create_task(self._influx_rh(server.port).get_data(self.DAYS, ["sensor.x"]))
+        for _ in range(100):
+            if server.answering.is_set():
+                break
+            await asyncio.sleep(0.05)
+        self.assertTrue(server.answering.is_set())
+        start = time.monotonic()
+        try:
+            await asyncio.wait_for(asyncio.to_thread(time.sleep, 0), 2)
+            waited = time.monotonic() - start
+        except TimeoutError:
+            waited = None
+        finally:
+            # Ends the read: the server closes the connection
+            server.close()
+            with self.assertLogs(logger, level="ERROR"):
+                self.assertFalse(await read)
+        self.assertIsNotNone(waited, "asyncio.to_thread waited behind the InfluxDB read")
+        self.assertLess(waited, 0.5)
+
+    def _tls_context(self):
+        import ssl
+
+        import trustme
+
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        trustme.CA().issue_cert("127.0.0.1").configure_cert(context)
+        return context
+
+    async def _assert_cut(self, server, rh):
+        """The read returns at its deadline and its connection is shut at once."""
+        start = time.monotonic()
+        with self.assertLogs(logger, level="ERROR") as cm:
+            self.assertFalse(await rh.get_data(self.DAYS, ["sensor.x"]))
+        self.assertTrue(server.answering.is_set())
+        self.assertLess(time.monotonic() - start, 3.5)
+        self.assertTrue(any("InfluxDB read stopped" in x for x in cm.output))
+        self.assertTrue(server.client_closed.wait(2), "the connection was not shut")
+
+    async def test_a_trickling_tls_reply_is_cut_at_the_deadline(self):
+        # The TLS wrap takes over the socket urllib3 opened: shutting that one does nothing
+        self._short_limits(timeout_s=(1, 1), deadline_s=1)
+        server = _TrickleServer(seconds=8, tls=self._tls_context())
+        self.addCleanup(server.close)
+        rh = self._rh(
+            {
+                "use_influxdb": True,
+                "influxdb_host": "127.0.0.1",
+                "influxdb_port": server.port,
+                "influxdb_use_ssl": True,
+                "influxdb_verify_ssl": False,
+            }
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # InsecureRequestWarning
+            await self._assert_cut(server, rh)
+
+    async def test_a_read_through_a_trickling_proxy_is_cut_at_the_deadline(self):
+        # requests builds a proxy's connection pools apart from the others, on first use
+        for use_ssl, variable in ((False, "HTTP_PROXY"), (True, "HTTPS_PROXY")):
+            with self.subTest(proxy=variable):
+                self._short_limits(timeout_s=(1, 1), deadline_s=1)
+                server = _TrickleServer(seconds=8)
+                self.addCleanup(server.close)
+                proxy = {variable: f"http://127.0.0.1:{server.port}"}
+                with patch.dict(os.environ, proxy):
+                    for name in ("NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy"):
+                        os.environ.pop(name, None)
+                    rh = self._rh(
+                        {
+                            "use_influxdb": True,
+                            "influxdb_host": "127.0.0.1",
+                            "influxdb_port": 9,  # never reached: the proxy stands in
+                            "influxdb_use_ssl": use_ssl,
+                            "influxdb_verify_ssl": False,
+                        }
+                    )
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        await self._assert_cut(server, rh)
+                # It went through the proxy: a proxy request or a CONNECT
+                first = server.request.split(b" ", 2)[:2]
+                self.assertIn(
+                    first, ([b"GET", b"http://127.0.0.1:9/ping"], [b"CONNECT", b"127.0.0.1:9"])
+                )
+
+    async def test_a_queued_read_is_dropped_at_its_deadline(self):
+        # One InfluxDB thread, held by another read: this one waits in the queue, and
+        # once its action has given up on it, it must never run
+        self._short_limits(timeout_s=(1, 1), deadline_s=0.3)
+        self.enterContext(patch.object(retrieve_hass, "INFLUXDB_CUT_GRACE_S", 0.1))
+        executor = ThreadPoolExecutor(max_workers=1)
+        self.enterContext(patch.object(retrieve_hass, "_influx_executor", executor))
+        release = threading.Event()
+        blocker = executor.submit(release.wait, 10)
+        self.addCleanup(release.set)
+        rh = self._influx_rh(9)
+        with patch.object(rh, "get_data_influxdb", return_value=True) as read:
+            with self.assertLogs(logger, level="ERROR"):
+                self.assertFalse(await rh.get_data(self.DAYS, ["sensor.x"]))
+            release.set()
+            blocker.result(timeout=5)
+            await asyncio.to_thread(executor.shutdown, wait=True)
+        read.assert_not_called()
+
+    async def test_what_an_abandoned_read_logs_later_stays_out_of_the_action_log(self):
+        self._short_limits(timeout_s=(1, 1), deadline_s=0.3)
+        self.enterContext(patch.object(retrieve_hass, "INFLUXDB_CUT_GRACE_S", 0.1))
+        release, done = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        rh = self._influx_rh(9)
+
+        def stuck_read(*_args):
+            # A read that does not notice the cut, and logs once it gets going again
+            release.wait(10)
+            rh.logger.error("LATE LINE from the abandoned read")
+            done.set()
+            return False
+
+        action_lines, detail_lines = [], []
+        for name, lines in ((logger.name, action_lines), ("emhass.database", detail_lines)):
+            handler = logging.Handler(logging.DEBUG)
+            handler.emit = lambda record, lines=lines: lines.append(record.getMessage())
+            target = logging.getLogger(name)
+            target.addHandler(handler)
+            self.addCleanup(target.removeHandler, handler)
+            self.addCleanup(target.setLevel, target.level)
+            target.setLevel(logging.DEBUG)
+        with patch.object(rh, "get_data_influxdb", side_effect=stuck_read):
+            self.assertFalse(await rh.get_data(self.DAYS, ["sensor.x"]))
+            release.set()
+            self.assertTrue(await asyncio.to_thread(done.wait, 5))
+        self.assertFalse(any("LATE LINE" in line for line in action_lines), action_lines)
+        self.assertTrue(any("LATE LINE" in line for line in detail_lines), detail_lines)
+        # The thread is free again, and what it logs next reaches its action as before
+        self.assertFalse(retrieve_hass._abandoned_reads)
+
+    def test_a_server_that_cannot_be_reached_stops_the_read(self):
+        # No query on the default measurement, and no next sensor, once the server has
+        # failed to answer
+        import requests
+
+        rh = self._influx_rh(9)
+        rh._measurement_cache = {}  # as _init_influx_client leaves it
+        client = MagicMock()
+        client.query.side_effect = requests.exceptions.ConnectionError("down")
+        with (
+            patch.object(rh, "_init_influx_client", return_value=client),
+            self.assertLogs(logger, level="ERROR") as cm,
+        ):
+            self.assertFalse(rh.get_data_influxdb(self.DAYS, ["sensor.a", "sensor.b"]))
+        self.assertEqual(client.query.call_count, 1)
+        self.assertTrue(any("could not reach" in x for x in cm.output))
+        client.close.assert_called_once()
+
+    def test_the_deadline_starts_at_the_first_request(self):
+        # Loading the client and building it do not count against the read
+        class Ping(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Ping)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        session = retrieve_hass._influx_session(0.3)
+        self.addCleanup(session.close)
+        time.sleep(0.4)
+        url = f"http://127.0.0.1:{server.server_port}/ping"
+        self.assertEqual(session.request("GET", url, timeout=(1, 1)).status_code, 204)
+        time.sleep(0.4)
+        with self.assertRaises(TimeoutError):
+            session.request("GET", url, timeout=(1, 1))
+
+    def test_a_deadline_during_the_ping_reads_as_could_not_reach(self):
+        rh = self._influx_rh(9)
+        with self.assertLogs(logger, level="ERROR") as cm:
+            self.assertIsNone(rh._init_influx_client(session=retrieve_hass._influx_session(0)))
+        self.assertTrue(cm.output[-1].endswith("could not reach the configured InfluxDB server"))
+        self.assertNotIn("Deadline", cm.output[-1])
+
+    def test_a_pool_manager_that_cannot_be_tracked_is_logged_once(self):
+        import requests
+
+        self.enterContext(patch.object(retrieve_hass, "_logged_once", set()))
+        with self.assertLogs("emhass.database", level="ERROR") as cm:
+            for _ in range(2):
+                adapter = requests.adapters.HTTPAdapter()
+                adapter.poolmanager = object()
+                retrieve_hass._influx_session(1).mount("http://", adapter)
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn("cannot be cut", cm.output[0])
+
+    def _points(self):
+        start = self.DAYS[0]
+        return [
+            [(start + pd.Timedelta(minutes=30 * i)).strftime("%Y-%m-%dT%H:%M:%SZ"), 100.0 + i]
+            for i in range(48)
+        ]
+
+    def _standin(self, **kwargs):
+        server = _InfluxStandin(**kwargs)
+        self.addCleanup(server.stop)
+        return server
+
+    def test_a_server_that_closes_every_connection_keeps_one_duplicate_open(self):
+        # Connection: close, as some reverse proxies answer: a new connection for each
+        # query. Each one's duplicate is closed once urllib3 is done with that
+        # connection, not when the whole read ends
+        server = self._standin(measurements=[f"m{i}" for i in range(60)], close=True)
+        made, peak = [], [0]
+        real_dup = socket.socket.dup
+
+        def counting_dup(sock):
+            duplicate = real_dup(sock)
+            made.append(duplicate)
+            peak[0] = max(peak[0], sum(d.fileno() != -1 for d in made))
+            return duplicate
+
+        rh = self._influx_rh(server.port)
+        with patch.object(socket.socket, "dup", counting_dup), self.assertLogs(logger, "DEBUG"):
+            rh.get_data_influxdb(self.DAYS, ["sensor.x"])
+        self.assertGreater(len(server.queries), 60)
+        self.assertGreater(len(made), 60)
+        # No more than the connections the pool can hold (10)
+        self.assertLessEqual(peak[0], 10)
+        self.assertEqual(sum(d.fileno() != -1 for d in made), 0)
+
+    def test_a_connection_urllib3_drops_is_closed_at_once(self):
+        # The server sees the client close a connection when urllib3 drops it, not when
+        # the read ends
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(4)
+        self.addCleanup(listener.close)
+        saw_close = []
+
+        def serve():
+            conn, _ = listener.accept()
+            with conn:
+                conn.settimeout(2)
+                conn.recv(65536)
+                conn.sendall(b"HTTP/1.1 204 No Content\r\nX-Influxdb-Version: 1.8\r\n\r\n")
+                try:
+                    saw_close.append(conn.recv(1) == b"")
+                except OSError:
+                    saw_close.append(False)
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        session = retrieve_hass._influx_session(60)
+        self.addCleanup(session.close)
+        url = f"http://127.0.0.1:{listener.getsockname()[1]}/ping"
+        self.assertEqual(session.get(url, timeout=(1, 1)).status_code, 204)
+        for adapter in session.adapters.values():
+            adapter.poolmanager.clear()
+        thread.join(3)
+        self.assertEqual(saw_close, [True])
+
+    async def test_a_body_trickling_after_connection_close_is_cut_at_the_deadline(self):
+        # http.client closes such a connection before reading the body: its duplicate
+        # must still be there for the cut
+        self._short_limits(timeout_s=(1, 1), deadline_s=1)
+        server = _TrickleServer(seconds=8, head=_TrickleServer.BODY_TRICKLE)
+        self.addCleanup(server.close)
+        await self._assert_cut(server, self._influx_rh(server.port))
+
+    def test_a_connection_opened_after_the_cut_is_shut_at_once(self):
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(4)
+        self.addCleanup(listener.close)
+        session = retrieve_hass._influx_session(60)
+        self.addCleanup(session.close)
+        session.cut()
+        url = f"http://127.0.0.1:{listener.getsockname()[1]}/"
+        conn = session.get_adapter(url).poolmanager.connection_from_url(url)._new_conn()
+        conn.connect()
+        self.addCleanup(conn.close)
+        # The server sees the client end it at once
+        accepted, _ = listener.accept()
+        self.addCleanup(accepted.close)
+        accepted.settimeout(1)
+        try:
+            got = accepted.recv(1)
+        except TimeoutError:
+            got = "not shut"
+        except OSError:
+            got = b""
+        self.assertEqual(got, b"")
+
+    def test_a_socket_that_cannot_be_duplicated_is_still_read(self):
+        # A SOCKS socket may raise anything from dup(): the read goes on, uncuttable
+        server = self._standin()
+        self.enterContext(patch.object(retrieve_hass, "_logged_once", set()))
+
+        def no_dup(_sock):
+            raise ValueError("cannot dup")
+
+        session = retrieve_hass._influx_session(60)
+        self.addCleanup(session.close)
+        url = f"http://127.0.0.1:{server.port}/ping"
+        with (
+            patch.object(socket.socket, "dup", no_dup),
+            self.assertLogs("emhass.database", level="ERROR") as cm,
+        ):
+            for _ in range(2):
+                self.assertEqual(session.get(url, timeout=(1, 1)).status_code, 204)
+                for adapter in session.adapters.values():
+                    adapter.poolmanager.clear()
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn("cannot be duplicated", cm.output[0])
+
+    def _tracked_connection(self):
+        """(session, a connection of its own pool to a listener on 127.0.0.1, the
+        duplicates made from here on)."""
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(8)
+        self.addCleanup(listener.close)
+        session = retrieve_hass._influx_session(60)
+        self.addCleanup(session.close)
+        url = f"http://127.0.0.1:{listener.getsockname()[1]}/"
+        conn = session.get_adapter(url).poolmanager.connection_from_url(url)._new_conn()
+        made = []
+        real_dup = socket.socket.dup
+
+        def recording_dup(sock):
+            duplicate = real_dup(sock)
+            made.append(duplicate)
+            return duplicate
+
+        self.enterContext(patch.object(socket.socket, "dup", recording_dup))
+        return session, conn, made
+
+    def test_a_connection_that_reconnects_in_place_closes_its_old_duplicate(self):
+        # urllib3 can open a new socket on the same connection object: the duplicate of
+        # the socket it had is closed once that socket is, not kept for the whole read
+        session, conn, made = self._tracked_connection()
+        conn.connect()
+        first = conn.sock
+        first.close()
+        conn.connect()
+        self.addCleanup(conn.close)
+        self.assertEqual(len(made), 2)
+        self.assertEqual(made[0].fileno(), -1)
+        self.assertNotEqual(made[1].fileno(), -1)
+
+    def test_the_session_closes_a_duplicate_still_waiting_for_its_socket(self):
+        # A connection closed while its reply is still being read (Connection: close)
+        # keeps its duplicate until that socket closes; the session's close ends it
+        session, conn, made = self._tracked_connection()
+        conn.connect()
+        # As http.client leaves it: the reply's file object keeps the socket open
+        reply = conn.sock.makefile("rb")
+        self.addCleanup(reply.close)
+        conn.close()
+        self.assertNotEqual(made[0].fileno(), -1)
+        session.close()
+        self.assertEqual(made[0].fileno(), -1)
+
+    def test_a_socket_that_cannot_be_weakly_referenced_keeps_its_duplicate(self):
+        # It cannot tell when that socket closes: the duplicate is kept until the
+        # session closes, so a reply still on that socket can still be cut
+        session, conn, made = self._tracked_connection()
+
+        def no_weak_reference(_obj):
+            raise TypeError("cannot create weak reference")
+
+        self.enterContext(
+            patch.object(retrieve_hass, "weakref", SimpleNamespace(ref=no_weak_reference))
+        )
+        conn.connect()
+        first = conn.sock
+        self.addCleanup(first.close)
+        conn.connect()
+        self.addCleanup(conn.close)
+        self.assertNotEqual(made[0].fileno(), -1)
+        session.cut()
+        session.close()
+        self.assertEqual(made[0].fileno(), -1)
+
+    def test_a_socket_that_cannot_say_whether_it_is_open_keeps_its_duplicate(self):
+        # Its fileno() raises: "cannot tell" is not taken as closed, so the duplicate is
+        # kept, through the next connection's check, until the session closes
+        session, conn, made = self._tracked_connection()
+        conn.connect()
+        first = conn.sock
+        self.addCleanup(first.close)
+
+        class Unsure:
+            def fileno(self):
+                raise OSError("cannot tell")
+
+        unsure = Unsure()
+        conn.sock = unsure
+        conn.connect()
+        self.addCleanup(conn.close)
+        other = session.get_adapter(f"http://127.0.0.1:{conn.port}/")
+        another = other.poolmanager.connection_from_url(f"http://127.0.0.1:{conn.port}/")
+        extra = another._new_conn()
+        extra.connect()
+        self.addCleanup(extra.close)
+        self.assertEqual(len(made), 3)
+        self.assertNotEqual(made[0].fileno(), -1)
+        session.close()
+        self.assertEqual(made[0].fileno(), -1)
+        self.assertIsNotNone(unsure)
+
+    def test_a_request_ends_the_read_when_the_cut_or_the_deadline_failed_it(self):
+        # How a failed request is told apart from one query the server could not answer.
+        # The clock is the session's own, held still unless a case moves it
+        import requests
+
+        clock = [1000.0]
+        self.enterContext(
+            patch.object(retrieve_hass, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+        )
+        url = "http://127.0.0.1:9/query"
+
+        def failing(session, exc, effect=None):
+            def request(*_args, **_kwargs):
+                if effect is not None:
+                    effect(session)
+                raise exc
+
+            return request
+
+        def advance(_session):
+            clock[0] += 100
+
+        cases = (
+            # its read timeout was the time left: the deadline
+            ("read timeout at the deadline", 0.5, requests.exceptions.ReadTimeout(), None, True),
+            (
+                "connect timeout at the deadline",
+                0.5,
+                requests.exceptions.ConnectTimeout(),
+                None,
+                True,
+            ),
+            # a read timeout shorter than the time left: one slow query
+            (
+                "read timeout before the deadline",
+                100,
+                requests.exceptions.ReadTimeout(),
+                None,
+                False,
+            ),
+            (
+                "reset after the deadline passed",
+                100,
+                requests.exceptions.ConnectionError(),
+                advance,
+                True,
+            ),
+            ("reset because of the cut", 100, requests.exceptions.ConnectionError(), "cut", True),
+            ("reset", 100, requests.exceptions.ConnectionError(), None, False),
+        )
+        for name, seconds, exc, effect, ends in cases:
+            with self.subTest(case=name):
+                session = retrieve_hass._influx_session(seconds)
+                self.addCleanup(session.close)
+                if effect == "cut":
+                    effect = type(session).cut
+                with patch.object(requests.Session, "request", failing(session, exc, effect)):
+                    expected = retrieve_hass._InfluxDeadlineExceeded if ends else type(exc)
+                    with self.assertRaises(expected) as caught:
+                        session.request("GET", url, timeout=(5, 5))
+                    if not ends:
+                        self.assertNotIsInstance(caught.exception, TimeoutError)
+
+    def test_only_a_failure_to_connect_is_taken_as_the_server_down(self):
+        # The read ends on these; on anything else the query is skipped
+        import requests
+
+        closed = socket.socket()
+        closed.bind(("127.0.0.1", 0))
+        refused_port = closed.getsockname()[1]
+        closed.close()
+        silent = _SilentServer(hold_s=2)
+        self.addCleanup(silent.close)
+
+        def one_shot(reply: bytes, reset: bool):
+            listener = socket.socket()
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            self.addCleanup(listener.close)
+
+            def serve():
+                conn, _ = listener.accept()
+                conn.recv(65536)
+                conn.sendall(reply)
+                if reset:
+                    conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                conn.close()
+
+            threading.Thread(target=serve, daemon=True).start()
+            return listener.getsockname()[1]
+
+        session = retrieve_hass._influx_session(60)
+        self.addCleanup(session.close)
+        cases = (
+            ("refused", refused_port, True),
+            ("read timeout", silent.port, False),
+            ("reset", one_shot(b"", reset=True), False),
+            (
+                "cut off",
+                one_shot(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial", reset=False),
+                False,
+            ),
+        )
+        for name, port, ends in cases:
+            with self.subTest(case=name):
+                with self.assertRaises(requests.exceptions.RequestException) as caught:
+                    _ = session.get(f"http://127.0.0.1:{port}/query", timeout=(1, 0.3)).content
+                self.assertEqual(retrieve_hass._could_not_connect(caught.exception), ends)
+                # Each still reads as "could not reach" in the action log
+                self.assertTrue(retrieve_hass._unreachable(caught.exception))
+
+    def test_one_slow_query_skips_that_query_not_the_read(self):
+        # A read timeout on one tag query or one SELECT: the server answers the rest. A
+        # skipped tag query sends the sensor it was looking for to that measurement's
+        # SELECT (see the next test), here where it is
+        self._short_limits(timeout_s=(1, 0.3), deadline_s=30)
+        points = self._points()
+        server = self._standin(
+            measurements=["W", "kWh"],
+            entity_in={"W": ["w"], "kWh": ["e"]},
+            slow={'FROM "kWh"': 0.8},
+            points={"e": points, "w": points},
+            by_measurement=True,
+        )
+        rh = self._influx_rh(server.port)
+        with self.assertLogs(logger, "DEBUG"):
+            self.assertTrue(rh.get_data_influxdb(self.DAYS, ["sensor.w", "sensor.e"]))
+        self.assertEqual(list(rh.df_final.columns), ["sensor.w", "sensor.e"])
+        self.assertEqual(rh._measurement_cache, {"w": "W"})
+        server = self._standin(
+            measurements=["W"],
+            entity_in={"W": ["a", "b"]},
+            slow={"'a'": 0.8},
+            points={"a": points, "b": points},
+        )
+        rh = self._influx_rh(server.port)
+        with self.assertLogs(logger, "DEBUG"):
+            self.assertTrue(rh.get_data_influxdb(self.DAYS, ["sensor.a", "sensor.b"]))
+        self.assertEqual(list(rh.df_final.columns), ["sensor.b"])
+
+    @staticmethod
+    def _selected_from(server):
+        """The measurement of each SELECT the stand-in was sent, in order."""
+        return [_selected_measurement(q) for q in server.queries if "SELECT" in q]
+
+    def _assert_read_from_w_only(self, server, rh, sensors, read, cm):
+        """``read`` are the sensors read; the rest are skipped with the fixed line. Every
+        SELECT is from W, kW is never asked, and nothing is cached."""
+        self.assertEqual(list(rh.df_final.columns) if read else [], read)
+        self.assertEqual(self._selected_from(server), ["W"] * len(sensors))
+        self.assertFalse([q for q in server.queries if 'FROM "kW"' in q])
+        self.assertEqual(rh._measurement_cache, {})
+        skipped = [
+            f"InfluxDB sensor {s.removeprefix('sensor.')!r} skipped: a query looking for its "
+            "measurement failed"
+            for s in sensors
+            if s not in read
+        ]
+        lines = [r.getMessage() for r in cm.records if "skipped" in r.getMessage()]
+        self.assertEqual(lines, skipped)
+
+    def test_a_skipped_tag_query_takes_no_other_measurement(self):
+        # A sensor whose unit changed from W to kW is in both. With the tag query on W
+        # skipped, kW would be the first match, read with values 1000 times off; the
+        # default measurement would be a guess. Neither is taken: W's own SELECT decides,
+        # as a tag query that found the sensor there would have. Data there is read;
+        # none skips the sensor, with a fixed line. Nothing is cached either way
+        self._short_limits(timeout_s=(1, 0.3), deadline_s=30)
+        points = self._points()
+        for entity_in, read in (
+            ({"W": ["e"], "kW": ["e"]}, ["sensor.e"]),
+            ({"W": ["e"]}, ["sensor.e"]),
+            ({"kW": ["e"]}, []),
+        ):
+            with self.subTest(entity_in=entity_in):
+                server = self._standin(
+                    measurements=["W", "kW"],
+                    entity_in=entity_in,
+                    slow={'SHOW TAG VALUES FROM "W"': 0.8},
+                    points={"e": points},
+                    by_measurement=True,
+                )
+                rh = self._influx_rh(server.port)
+                with self.assertLogs(logger, "DEBUG") as cm:
+                    self.assertEqual(rh.get_data_influxdb(self.DAYS, ["sensor.e"]), bool(read))
+                self._assert_read_from_w_only(server, rh, ["sensor.e"], read, cm)
+
+    def test_a_failed_tag_query_takes_no_other_measurement(self):
+        # A 5xx, a 408 or 429 (not now), an error inside a 200 (InfluxDB's own query
+        # timeout) or a reply cut off with no length (it arrives as JSON that does not
+        # parse) may hide the entity as well as no reply does: W's SELECT decides, never
+        # kW, which would read it 1000 times off
+        self._short_limits(timeout_s=(1, 1), deadline_s=30)
+        points = self._points()
+        faults = (
+            "http500",
+            "http504",
+            "http408",
+            "http429",
+            "query timeout",
+            "max queries",
+            "cut, no length",
+        )
+        for fault in faults:
+            for entity_in, read in (
+                ({"W": ["e"], "kW": ["e"]}, ["sensor.e"]),
+                ({"kW": ["e"]}, []),
+            ):
+                with self.subTest(fault=fault, entity_in=entity_in):
+                    server = self._standin(
+                        measurements=["W", "kW"],
+                        entity_in=entity_in,
+                        faults={'SHOW TAG VALUES FROM "W"': fault},
+                        points={"e": points},
+                        by_measurement=True,
+                    )
+                    rh = self._influx_rh(server.port)
+                    with self.assertLogs(logger, "DEBUG") as cm:
+                        self.assertEqual(rh.get_data_influxdb(self.DAYS, ["sensor.e"]), bool(read))
+                    self._assert_read_from_w_only(server, rh, ["sensor.e"], read, cm)
+        # Every tag query failing so: a sensor in W is still read from it; one only in
+        # kW, a later measurement, is skipped, not read from W or the default
+        for fault in faults:
+            with self.subTest(fault=fault, every_tag_query=True):
+                server = self._standin(
+                    measurements=["W", "kW", "%"],
+                    entity_in={"W": ["a"], "kW": ["b"]},
+                    faults={"SHOW TAG VALUES": fault},
+                    points={"a": points, "b": points},
+                    by_measurement=True,
+                )
+                rh = self._influx_rh(server.port)
+                sensors = ["sensor.a", "sensor.b"]
+                with self.assertLogs(logger, "DEBUG") as cm:
+                    self.assertTrue(rh.get_data_influxdb(self.DAYS, sensors))
+                self._assert_read_from_w_only(server, rh, sensors, ["sensor.a"], cm)
+                asked = [q for q in server.queries if "SHOW TAG VALUES" in q]
+                self.assertEqual(len(asked), 1)
+        # A 4xx refuses the query: the next measurement is searched as before; an empty
+        # reply is how a measurement without the entity answers
+        for faults, entity_in in (
+            ({'SHOW TAG VALUES FROM "W"': "http400"}, {"W": ["e"], "kW": ["e"]}),
+            ({'SHOW TAG VALUES FROM "W"': "http403"}, {"W": ["e"], "kW": ["e"]}),
+            ({}, {"kW": ["e"]}),
+        ):
+            with self.subTest(faults=faults):
+                server = self._standin(
+                    measurements=["W", "kW"],
+                    entity_in=entity_in,
+                    faults=faults,
+                    points={"e": points},
+                )
+                rh = self._influx_rh(server.port)
+                with self.assertLogs(logger, "DEBUG"):
+                    self.assertTrue(rh.get_data_influxdb(self.DAYS, ["sensor.e"]))
+                self.assertEqual(rh._measurement_cache, {"e": "kW"})
+
+    def test_a_failed_tag_query_is_asked_once_per_read(self):
+        # Each sensor behind it would wait out the same timeout again: the measurement
+        # is remembered for the rest of the read, and asked again by the next read. The
+        # slow reply comes well after the read timeout, so a loaded machine still times
+        # it out
+        self._short_limits(timeout_s=(1, 0.6), deadline_s=30)
+        points = self._points()
+        for name, how in (
+            ("slow", {"slow": {'SHOW TAG VALUES FROM "W"': 1.5}}),
+            ("http500", {"faults": {'SHOW TAG VALUES FROM "W"': "http500"}}),
+        ):
+            with self.subTest(failure=name):
+                server = self._standin(
+                    measurements=["W", "kW"],
+                    entity_in={"kW": ["a", "b", "c"]},
+                    points={"a": points, "b": points, "c": points},
+                    by_measurement=True,
+                    **how,
+                )
+                rh = self._influx_rh(server.port)
+                sensors = ["sensor.a", "sensor.b", "sensor.c"]
+                for reads in (1, 2):
+                    with self.assertLogs(logger, "DEBUG") as cm:
+                        self.assertFalse(rh.get_data_influxdb(self.DAYS, sensors))
+                    asked = [q for q in server.queries if 'SHOW TAG VALUES FROM "W"' in q]
+                    self.assertEqual(len(asked), reads)
+                    skipped = [r.getMessage() for r in cm.records if "skipped" in r.getMessage()]
+                    self.assertEqual(len(skipped), 3, skipped)
+                    self.assertEqual(self._selected_from(server), ["W"] * 3 * reads)
+                self.assertFalse([q for q in server.queries if 'FROM "kW"' in q])
+
+    def test_a_tag_query_the_server_refuses_is_passed_over(self):
+        # A 4xx says the server refuses the query: the next measurement is searched as
+        # before, and the default is still the fallback for a server that refuses all.
+        # On any other failure the failed measurement is given for its SELECT to decide,
+        # never a later one, and nothing is cached
+        import requests
+        from influxdb.exceptions import InfluxDBClientError, InfluxDBServerError
+
+        def shown(*names):
+            result = MagicMock()
+            result.get_points.return_value = [{"name": n} for n in names]
+            return result
+
+        def tags(*entities):
+            result = MagicMock()
+            result.get_points.return_value = [{"key": "entity_id", "value": e} for e in entities]
+            return result
+
+        refused = InfluxDBClientError("error parsing query", 400)
+        forbidden = InfluxDBClientError("error authorizing query", 403)
+        for answers, found in (
+            ([shown("W", "kW"), refused, tags("e")], "kW"),
+            ([shown("W", "kW"), forbidden, tags("e")], "kW"),
+            ([shown("W", "kW"), refused, refused], "W"),
+            ([shown("W", "kW"), requests.exceptions.ReadTimeout("slow")], "W"),
+            ([shown("W", "kW"), requests.exceptions.ChunkedEncodingError("cut")], "W"),
+            ([shown("W", "kW"), InfluxDBServerError("timeout")], "W"),
+            ([shown("W", "kW"), InfluxDBClientError("request time-out", 408)], "W"),
+            ([shown("W", "kW"), InfluxDBClientError("too early", 425)], "W"),
+            ([shown("W", "kW"), InfluxDBClientError("too many requests", 429)], "W"),
+            ([shown("W", "kW"), InfluxDBClientError("query-timeout limit exceeded")], "W"),
+            ([shown("W", "kW"), requests.exceptions.JSONDecodeError("cut", "{", 1)], "W"),
+            ([shown("W", "kW"), KeyError("value")], "W"),
+        ):
+            with self.subTest(answers=answers[1:], found=found):
+                rh = self._influx_rh(9)
+                rh._measurement_cache = {}  # as _init_influx_client leaves it
+                client = MagicMock()
+                client.query.side_effect = answers
+                self.assertEqual(rh._discover_entity_measurement(client, "e"), found)
+                self.assertEqual(client.query.call_count, len(answers))
+                self.assertEqual(rh._measurement_cache, {"e": found} if found == "kW" else {})
+
+    def test_a_failure_to_connect_on_any_query_ends_the_read(self):
+        import requests
+        from urllib3.exceptions import MaxRetryError, NewConnectionError
+
+        refused = requests.exceptions.ConnectionError(
+            MaxRetryError(None, "/query", NewConnectionError(None, "refused"))
+        )
+        shown = MagicMock()
+        shown.get_points.return_value = [{"name": "W"}]
+        tags = MagicMock()
+        tags.get_points.return_value = [{"key": "entity_id", "value": "a"}]
+        for site, answers in (("tag query", [shown, refused]), ("select", [shown, tags, refused])):
+            with self.subTest(site=site):
+                rh = self._influx_rh(9)
+                rh._measurement_cache = {}  # as _init_influx_client leaves it
+                client = MagicMock()
+                client.query.side_effect = answers
+                with (
+                    patch.object(rh, "_init_influx_client", return_value=client),
+                    self.assertLogs(logger, level="ERROR") as cm,
+                ):
+                    self.assertFalse(rh.get_data_influxdb(self.DAYS, ["sensor.a", "sensor.b"]))
+                # Nothing after the failure: no default measurement, no next sensor
+                self.assertEqual(client.query.call_count, len(answers))
+                self.assertTrue(any("could not reach" in x for x in cm.output))
+
+    def test_a_query_that_runs_into_the_deadline_ends_the_read(self):
+        # Its read timeout was the time left: the deadline, not one slow query
+        self._short_limits(timeout_s=(2, 2), deadline_s=0.6)
+        points = self._points()
+        server = self._standin(
+            measurements=["W"],
+            entity_in={"W": ["a", "b"]},
+            slow={"'b'": 3},
+            points={"a": points, "b": points},
+        )
+        rh = self._influx_rh(server.port)
+        with self.assertLogs(logger, level="ERROR") as cm:
+            self.assertFalse(rh.get_data_influxdb(self.DAYS, ["sensor.a", "sensor.b"]))
+        self.assertTrue(any("took longer than" in x for x in cm.output), cm.output)
+
+    async def test_a_cancel_during_the_grace_wait_still_lets_the_read_go(self):
+        self._short_limits(timeout_s=(1, 1), deadline_s=0.2)
+        self.enterContext(patch.object(retrieve_hass, "INFLUXDB_CUT_GRACE_S", 5))
+        release, done = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        rh = self._influx_rh(9)
+
+        def stuck_read(*_args):
+            release.wait(10)
+            rh.logger.error("LATE LINE from the cancelled read")
+            done.set()
+            return False
+
+        action_lines, detail_lines = self._capture_lines(logger.name, "emhass.database")
+        with patch.object(rh, "get_data_influxdb", side_effect=stuck_read):
+            task = asyncio.create_task(rh.get_data(self.DAYS, ["sensor.x"]))
+            # Past the deadline and its margin, inside the grace wait
+            await asyncio.sleep(1.2)
+            self.assertFalse(task.done())
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            release.set()
+            self.assertTrue(await asyncio.to_thread(done.wait, 5))
+        self.assertTrue(any("the action was cancelled" in x for x in action_lines), action_lines)
+        self.assertFalse(any("LATE LINE" in x for x in action_lines), action_lines)
+        self.assertTrue(any("LATE LINE" in x for x in detail_lines), detail_lines)
+
+    async def test_an_abandoned_read_on_the_database_logger_itself_does_not_loop(self):
+        self._short_limits(timeout_s=(1, 1), deadline_s=0.2)
+        self.enterContext(patch.object(retrieve_hass, "INFLUXDB_CUT_GRACE_S", 0.1))
+        db_logger = logging.getLogger("emhass.database")
+        self.addCleanup(db_logger.removeFilter, retrieve_hass._abandoned_read_filter)
+        release, done = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        rh = self._influx_rh(9)
+        rh.logger = db_logger
+
+        def stuck_read(*_args):
+            release.wait(10)
+            rh.logger.error("LATE LINE on the database logger")
+            done.set()
+            return False
+
+        (detail_lines,) = self._capture_lines("emhass.database")
+        with patch.object(rh, "get_data_influxdb", side_effect=stuck_read):
+            self.assertFalse(await rh.get_data(self.DAYS, ["sensor.x"]))
+            release.set()
+            self.assertTrue(await asyncio.to_thread(done.wait, 5))
+        self.assertEqual(sum("LATE LINE" in x for x in detail_lines), 1, detail_lines)
+
+    def _capture_lines(self, *names):
+        """The messages each named logger handles from here on, one list per name."""
+        captured = []
+        for name in names:
+            lines = []
+            handler = logging.Handler(logging.DEBUG)
+            handler.emit = lambda record, lines=lines: lines.append(record.getMessage())
+            target = logging.getLogger(name)
+            target.addHandler(handler)
+            self.addCleanup(target.removeHandler, handler)
+            self.addCleanup(target.setLevel, target.level)
+            target.setLevel(logging.DEBUG)
+            captured.append(lines)
+        return captured
+
+    async def test_the_victoriametrics_session_has_a_timeout(self):
+        rh = self._rh({"use_victoriametrics": True, "victoriametrics_host": "127.0.0.1"})
+        with (
+            patch.object(rh, "_fetch_sensor_data_vm", AsyncMock(return_value=None)),
+            patch(
+                "emhass.retrieve_hass.aiohttp.ClientSession", wraps=aiohttp.ClientSession
+            ) as session_class,
+        ):
+            await rh.get_data_victoriametrics(self.DAYS, ["sensor.x"])
+        timeout = session_class.call_args.kwargs["timeout"]
+        self.assertEqual((timeout.total, timeout.connect, timeout.sock_read), (60, 10, 30))
+
+    async def test_a_silent_victoriametrics_server_times_out_cleanly(self):
+        self._short_limits()
+        server = _SilentServer(hold_s=2)
+        self.addCleanup(server.close)
+        rh = self._rh(
+            {
+                "use_victoriametrics": True,
+                "victoriametrics_host": "127.0.0.1",
+                "victoriametrics_port": server.port,
+            }
+        )
+        start = time.monotonic()
+        with self.assertLogs(logger, level="ERROR") as cm:
+            self.assertFalse(await rh.get_data(self.DAYS, ["sensor.x"]))
+        self.assertLess(time.monotonic() - start, 1.5)
+        line = next(x for x in cm.output if "Network error" in x)
+        self.assertIn("could not reach the configured VictoriaMetrics server", line)
+        self.assertNotIn(str(server.port), line)
 
 
 if __name__ == "__main__":

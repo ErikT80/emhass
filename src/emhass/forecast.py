@@ -1,4 +1,3 @@
-import ast
 import asyncio
 import bz2
 import copy
@@ -44,10 +43,8 @@ import logging
 import math
 import numbers
 import os
-import pickle
 import pickle as cPickle
 import re
-import tempfile
 from datetime import datetime, timedelta
 from typing import Literal
 from urllib.parse import quote
@@ -67,16 +64,22 @@ from pvlib.temperature import TEMPERATURE_MODEL_PARAMETERS
 from sklearn.metrics import mean_squared_error, r2_score
 from sklearn.model_selection import GridSearchCV, TimeSeriesSplit
 
+from emhass import state_files
+from emhass.atomic_file import atomic_write
 from emhass.machine_learning_forecaster import MLForecaster
 from emhass.machine_learning_regressor import MLRegressor
 from emhass.retrieve_hass import RetrieveHass
 from emhass.utils import (
+    LITERAL_SHORT_LIST_MAX_CHARS,
+    RuntimeParamError,
     add_date_features,
     add_local_calendar_days,
     data_file_path,
     describe_invalid_forecast_value,
     get_days_list,
     get_forecast_start,
+    literal_eval_bounded,
+    private_temp_dir,
     pv_carrying_inverters,
     replace_file,
     set_df_index_freq,
@@ -84,6 +87,17 @@ from emhass.utils import (
 )
 
 header_accept = "application/json"
+# A run the default typical load forecast cannot be made for
+TYPICAL_FORECAST_REFUSED = (
+    "The typical load forecast has no value at every time step of this "
+    "optimization_time_step; send load_power_forecast as a list, or use a step "
+    "such as 20, 30 or 60 minutes"
+)
+# A cost or price forecast read from a list or a file over a grid of one time step
+ONE_STEP_FORECAST_REFUSED = (
+    "load_cost_forecast and prod_price_forecast, from a list or a file, need at least "
+    "two time steps: delta_forecast_daily x 1440 / optimization_time_step must be 2 or more"
+)
 error_msg_list_not_long_enough = "Passed data from passed list is not long enough"
 error_msg_method_not_valid = "Passed method is not valid"
 error_msg_tariff_schedule_time_zone = (
@@ -133,12 +147,18 @@ forecast_transport_errors = (TimeoutError, asyncio.TimeoutError, aiohttp.ClientE
 # ``DataFrame.attrs`` key under which ``_get_weather_open_meteo`` keeps the native 15-minute
 # weather beside the step-grid weather frame (see ``Forecast._build_pv_native_weather``).
 PV_NATIVE_WEATHER_ATTR = "pv_native_weather"
+# Marks a cached Open-Meteo weather frame interpolated by elapsed time (#1353). A frame cached by an
+# earlier version lacks it and may hold values from the positional interpolation, so it is refetched.
+OPEN_METEO_TIME_ALIGNED_ATTR = "open_meteo_time_aligned"
 
 # Per-plant PV power (#1150). Solcast and solar.forecast store one extra column per plant
 # next to the summed ``yhat`` of the cached frame (``yhat_plant0``, ``yhat_plant1``, ...), so
 # the plants ride the shared weather cache. Only a frame with two or more plants carries them.
 PV_PLANT_COLUMN_PREFIX = "yhat_plant"
 _PV_PLANT_COLUMN = re.compile(re.escape(PV_PLANT_COLUMN_PREFIX) + r"\d+")
+
+# A Solcast rooftop ID goes into the request URL path: letters, digits and dashes only.
+_SOLCAST_ROOFTOP_ID_RE = re.compile(r"[A-Za-z0-9-]+")
 
 
 def _is_pv_plant_column(name) -> bool:
@@ -366,6 +386,8 @@ class Forecast:
         self.freq = self.retrieve_hass_conf["optimization_time_step"]
         # True once the PV forecast is the mean over each step (native 15-minute weather used)
         self._pv_forecast_is_step_mean = False
+        # Optional PV quantile series (P10/P50/P90 + blend bias) captured for UI plots
+        self.last_pv_quantiles: dict[str, object] = {}
         self.time_zone = self.retrieve_hass_conf["time_zone"]
         self.method_ts_round = self.retrieve_hass_conf["method_ts_round"]
         self.time_delta = pd.to_timedelta(opt_time_delta, "hours")
@@ -595,10 +617,6 @@ class Forecast:
                         async with session.get(url, headers=headers) as response:
                             self.logger.debug("Returned HTTP status code: %s", response.status)
                             response.raise_for_status()
-                            """import bz2 # Uncomment to save a serialized data for tests
-                            import _pickle as cPickle
-                            with bz2.BZ2File("data/test_response_openmeteo_get_method.pbz2", "w") as f:
-                                cPickle.dump(response, f)"""
                             data = await response.json()
                             self.logger.info(
                                 "Saving response in Open-Meteo JSON cache file: %s",
@@ -638,8 +656,9 @@ class Forecast:
     ) -> pd.DataFrame:
         """Helper to retrieve weather data from Open-Meteo or cache.
 
-        ``skip_cache`` fetches without reading the cache: it was found stale, and
-        deleted, except on a dry run, which leaves it for the next live run.
+        ``skip_cache`` fetches without reading the weather cache. An unmarked
+        cache remains on disk until a successful refresh replaces it atomically,
+        so a concurrent request cannot lose a newer, valid cache.
         """
         if skip_cache or not os.path.isfile(w_forecast_cache_path):
             data_raw = await self.get_cached_open_meteo_forecast_json(
@@ -670,16 +689,14 @@ class Forecast:
                 }
             )
             if self.logger.isEnabledFor(logging.DEBUG) and not self.dry_run:
-                data_15min.to_csv(
-                    self.emhass_conf["data_path"] / "debug-weather-forecast-open-meteo.csv"
-                )
-            data = data_15min.reindex(self.forecast_dates)
-            data.interpolate(
-                method="linear",
-                axis=0,
-                limit=None,
-                limit_direction="both",
-                inplace=True,
+                self._debug_csv(data_15min, "debug-weather-forecast-open-meteo.csv")
+            # Preserve native samples until interpolation is complete; direct reindexing
+            # onto the optimisation grid would silently discard off-grid observations.
+            combined_index = data_15min.index.union(self.forecast_dates)
+            data = (
+                data_15min.reindex(combined_index)
+                .interpolate(method="time", axis=0, limit_direction="both")
+                .reindex(self.forecast_dates)
             )
             # The index is already self.forecast_dates (aligned by construction);
             # re-rounding it in UTC would collapse grids that are not UTC-aligned.
@@ -692,14 +709,22 @@ class Forecast:
             native = self._build_pv_native_weather(data_15min)
             if native is not None:
                 data.attrs[PV_NATIVE_WEATHER_ATTR] = native
-            if self.params["passed_data"].get("weather_forecast_cache", False):
+            data.attrs[OPEN_METEO_TIME_ALIGNED_ATTR] = True
+            if self._save_weather_cache():
                 data = await self.set_cached_forecast_data(w_forecast_cache_path, data)
         else:
             data = await self.get_cached_forecast_data(w_forecast_cache_path)
+            if data is not None and not data.attrs.get(OPEN_METEO_TIME_ALIGNED_ATTR):
+                self.logger.warning(
+                    "Open-Meteo weather cache was written before time-based interpolation; "
+                    "rebuilding it from the Open-Meteo forecast."
+                )
+                # Preserve the file until a successful atomic replacement. Another request
+                # could have installed a valid cache since this request read the old one.
+                data = None
             if data is None:
-                # Stale Open-Meteo cache was deleted — fetch fresh data from API.
                 self.logger.info(
-                    "Stale Open-Meteo cache removed; fetching fresh forecast from API."
+                    "Open-Meteo weather cache unavailable or outdated; fetching fresh forecast."
                 )
                 return await self._get_weather_open_meteo(
                     w_forecast_cache_path, use_legacy_pvlib, skip_cache=True
@@ -854,7 +879,7 @@ class Forecast:
         Returns True (and reserves) if it fits under max_calls, else False.
         """
         today = pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%d")
-        temp_dir = tempfile.gettempdir()
+        temp_dir = private_temp_dir(self.emhass_conf["data_path"])
         counter_path = os.path.join(temp_dir, f"emhass_solcast_calls_{today}.count")
 
         try:
@@ -1008,6 +1033,41 @@ class Forecast:
             else await self._get_cached_forecast_or_none(w_forecast_cache_path)
         )
         if cached_data is not None:
+            cached_provider = cached_data.attrs.get("emhass_weather_provider")
+            if cached_provider is not None and cached_provider != "solcast":
+                cached_data = None
+        if cached_data is not None:
+            cached_q = cached_data.attrs.get("emhass_pv_quantiles")
+            if (
+                isinstance(cached_q, dict)
+                and cached_q.get("p50") is not None
+                and cached_q.get("source", "solcast") == "solcast"
+            ):
+                q_timestamps = cached_q.get("timestamps")
+                if q_timestamps:
+                    q_index = pd.DatetimeIndex(pd.to_datetime(q_timestamps, utc=True))
+                    if self.forecast_dates.tz is not None:
+                        q_index = q_index.tz_convert(self.forecast_dates.tz)
+                    else:
+                        q_index = q_index.tz_localize(None)
+                else:
+                    q_index = self.forecast_dates
+                stored_bias = cached_q.get("bias")
+                reconstructed: dict[str, object] = {
+                    "bias": stored_bias
+                    if stored_bias is not None
+                    else self._parse_pv_quantile_bias(),
+                    "source": cached_q.get("source") or "solcast",
+                }
+                for q_key in ("p50", "p10", "p90"):
+                    raw_vals = cached_q.get(q_key)
+                    if raw_vals is not None and len(raw_vals) == len(q_index):
+                        reconstructed[q_key] = pd.Series(
+                            np.asarray(raw_vals, dtype=float), index=q_index
+                        ).reindex(cached_data.index)
+                    else:
+                        reconstructed[q_key] = None
+                self.last_pv_quantiles = reconstructed
             return cached_data
         if self.dry_run:
             self.logger.warning(dry_run_no_saved_forecast, "Solcast")
@@ -1037,6 +1097,14 @@ class Forecast:
                 "(empty or separators only)"
             )
             return False
+        # Each rooftop ID becomes part of the request URL path. Checked before
+        # the quota is reserved, so a bad value never counts against the daily limit.
+        if not all(_SOLCAST_ROOFTOP_ID_RE.fullmatch(rid) for rid in roof_ids):
+            self.logger.error(
+                "The solcast_rooftop_id parameter must list rooftop IDs of letters, "
+                "digits and dashes only"
+            )
+            return False
         # Reserve budget for all configured roofs before any HTTP request, so
         # a reservation that doesn't fit never yields a partial aggregate.
         if not self._solcast_rate_limit_ok(required_calls=len(roof_ids)):
@@ -1050,10 +1118,15 @@ class Forecast:
             "Authorization": "Bearer " + self.retrieve_hass_conf["solcast_api_key"],
             "Accept": header_accept,
         }
-        days_solcast = int(len(self.forecast_dates) * self.freq.seconds / 3600)
+        days_solcast = int(len(self.forecast_dates) * self.freq.total_seconds() / 3600)
         total_data = pd.DataFrame()
         # Each rooftop's own series, in rooftop order, before the sum.
         roof_series = []
+        p50_total: pd.Series | None = None
+        p10_total: pd.Series | None = None
+        p90_total: pd.Series | None = None
+        any_roof_has_p10 = False
+        any_roof_has_p90 = False
 
         # Conservative-bias blend factor, read once before the roof loop.
         # Default 0.0 = pure P50 (no-op). See _parse_pv_quantile_bias for the
@@ -1115,17 +1188,29 @@ class Forecast:
                             # bias=1 => pure P10 (conservative / low estimate).
                             # If pv_estimate10 is absent for an element, fall back to pv_estimate.
                             source_power = []
+                            source_p50 = []
+                            source_p10 = []
+                            source_p90 = []
+                            has_p10 = any(
+                                elm.get("pv_estimate10") is not None for elm in data["forecasts"]
+                            )
+                            has_p90 = any(
+                                elm.get("pv_estimate90") is not None for elm in data["forecasts"]
+                            )
+                            any_roof_has_p10 = any_roof_has_p10 or has_p10
+                            any_roof_has_p90 = any_roof_has_p90 or has_p90
                             for elm in data["forecasts"]:
                                 p50 = elm["pv_estimate"]
-                                if bias > 0.0:
-                                    p10 = elm.get("pv_estimate10")
-                                    if p10 is not None:
-                                        est = bias * p10 + (1.0 - bias) * p50
-                                    else:
-                                        est = p50
+                                p10 = elm.get("pv_estimate10")
+                                p90 = elm.get("pv_estimate90")
+                                if bias > 0.0 and p10 is not None:
+                                    est = bias * p10 + (1.0 - bias) * p50
                                 else:
                                     est = p50
                                 source_power.append(est * 1000)
+                                source_p50.append(p50 * 1000)
+                                source_p10.append((p50 if p10 is None else p10) * 1000)
+                                source_p90.append((p50 if p90 is None else p90) * 1000)
                             yhat = _solcast_overlap_average(
                                 solcast_period_starts,
                                 solcast_period_ends,
@@ -1133,6 +1218,39 @@ class Forecast:
                                 self.forecast_dates,
                                 self.freq,
                             )
+                            p50_yhat = pd.Series(
+                                _solcast_overlap_average(
+                                    solcast_period_starts,
+                                    solcast_period_ends,
+                                    np.asarray(source_p50, dtype="float64"),
+                                    self.forecast_dates,
+                                    self.freq,
+                                ),
+                                index=self.forecast_dates,
+                            )
+                            p50_total = p50_yhat if p50_total is None else (p50_total + p50_yhat)
+                            p10_yhat = pd.Series(
+                                _solcast_overlap_average(
+                                    solcast_period_starts,
+                                    solcast_period_ends,
+                                    np.asarray(source_p10, dtype="float64"),
+                                    self.forecast_dates,
+                                    self.freq,
+                                ),
+                                index=self.forecast_dates,
+                            )
+                            p10_total = p10_yhat if p10_total is None else (p10_total + p10_yhat)
+                            p90_yhat = pd.Series(
+                                _solcast_overlap_average(
+                                    solcast_period_starts,
+                                    solcast_period_ends,
+                                    np.asarray(source_p90, dtype="float64"),
+                                    self.forecast_dates,
+                                    self.freq,
+                                ),
+                                index=self.forecast_dates,
+                            )
+                            p90_total = p90_yhat if p90_total is None else (p90_total + p90_yhat)
                             data_tmp = pd.DataFrame({"yhat": yhat}, index=self.forecast_dates)
                         if len(total_data) == 0:
                             total_data = data_tmp.copy()
@@ -1171,10 +1289,30 @@ class Forecast:
                         self.logger.info("Retrying Solcast fetch in %ss", backoff)
                         await asyncio.sleep(backoff)
 
+        resolved_p10 = p10_total if any_roof_has_p10 else None
+        resolved_p90 = p90_total if any_roof_has_p90 else None
+        if p50_total is not None:
+            self.last_pv_quantiles = {
+                "p50": p50_total,
+                "p10": resolved_p10,
+                "p90": resolved_p90,
+                "bias": bias,
+                "source": "solcast",
+            }
         data = self._with_pv_plant_columns(total_data, roof_series)
-        if self.params["passed_data"].get("weather_forecast_cache", False) or self.params[
-            "passed_data"
-        ].get("weather_forecast_cache_only", False):
+        data.attrs["emhass_weather_provider"] = "solcast"
+        if p50_total is not None:
+            data.attrs["emhass_pv_quantiles"] = {
+                "timestamps": [str(ts) for ts in p50_total.index],
+                "p50": p50_total.tolist(),
+                "p10": resolved_p10.tolist() if resolved_p10 is not None else None,
+                "p90": resolved_p90.tolist() if resolved_p90 is not None else None,
+                "bias": bias,
+                "source": "solcast",
+            }
+        if self._save_weather_cache() or self.params["passed_data"].get(
+            "weather_forecast_cache_only", False
+        ):
             data = await self.set_cached_forecast_data(w_forecast_cache_path, data)
         return data
 
@@ -1232,8 +1370,9 @@ class Forecast:
         setting = self.retrieve_hass_conf.get("solar_forecast_kwp")
         if isinstance(setting, str) and setting.strip().startswith("["):
             try:
-                setting = ast.literal_eval(setting.strip())
-            except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+                # Length first: a few hundred KiB of text is a structure of a hundred MB
+                setting = literal_eval_bounded(setting.strip(), LITERAL_SHORT_LIST_MAX_CHARS)
+            except ValueError:
                 setting = None
             if not isinstance(setting, list):
                 return None, (
@@ -1260,6 +1399,10 @@ class Forecast:
             self.logger.error(kwp_fault)
             return False
         cached_data = await self._get_cached_forecast_or_none(w_forecast_cache_path)
+        if cached_data is not None:
+            cached_provider = cached_data.attrs.get("emhass_weather_provider")
+            if cached_provider is not None and cached_provider != "solar.forecast":
+                cached_data = None
         if cached_data is not None:
             return cached_data
         if self.dry_run:
@@ -1356,7 +1499,8 @@ class Forecast:
                     data = data + array_data
 
         data = self._with_pv_plant_columns(data, plane_series)
-        if self.params["passed_data"].get("weather_forecast_cache", False):
+        data.attrs["emhass_weather_provider"] = "solar.forecast"
+        if self._save_weather_cache():
             data = await self.set_cached_forecast_data(w_forecast_cache_path, data)
         return data
 
@@ -1377,12 +1521,16 @@ class Forecast:
             else []
         )
         if pv_inverters is None:
-            data = pd.read_csv(csv_path, header=None, names=["ts", "yhat"])
+            data = pd.read_csv(
+                state_files.input_source(self.emhass_conf, csv_path),
+                header=None,
+                names=["ts", "yhat"],
+            )
         else:
             # Above one inverter the column count is the point, so it is checked: with
             # `names` a short file would be padded with NaN and a wide one would shift
             # its first column into the index.
-            data = pd.read_csv(csv_path, header=None)
+            data = pd.read_csv(state_files.input_source(self.emhass_conf, csv_path), header=None)
             expected = 1 + len(pv_inverters)
             if data.shape[1] != expected:
                 self.logger.error(
@@ -1459,11 +1607,21 @@ class Forecast:
             self.logger.error(error_msg_list_not_long_enough)
             return None
 
-        data_list = data_list[: len(forecast_dates)]
-
-        data_list = self._blend_external_pv_p10(data_list, p10_list, len(forecast_dates))
+        p50_raw = list(data_list[: len(forecast_dates)])
+        data_list = self._blend_external_pv_p10(p50_raw, p10_list, len(forecast_dates))
         if data_list is None:
             return None
+
+        if p10_list is not None:
+            self.last_pv_quantiles = {
+                "p50": pd.Series(np.asarray(p50_raw, dtype=float), index=forecast_dates),
+                "p10": pd.Series(
+                    np.asarray(p10_list[: len(forecast_dates)], dtype=float), index=forecast_dates
+                ),
+                "p90": None,
+                "bias": self._parse_pv_quantile_bias(),
+                "source": "external",
+            }
 
         data_dict = {"ts": forecast_dates, "yhat": data_list}
         data = pd.DataFrame.from_dict(data_dict)
@@ -1536,6 +1694,9 @@ class Forecast:
                 )
                 return None
         series = []
+        p50_raw_series = []
+        p10_raw_series = []
+        any_inverter_p10 = False
         for inverter in pv_inverters:
             p50 = nested[inverter]
             p10 = None if nested_p10 is None else nested_p10[inverter]
@@ -1573,6 +1734,27 @@ class Forecast:
                 )
                 return None
             series.append(pd.Series(array))
+            p50_raw_arr = np.asarray(p50[:n_steps], dtype=float)
+            p50_raw_series.append(pd.Series(p50_raw_arr))
+            if p10 is not None:
+                any_inverter_p10 = True
+                p10_raw_series.append(pd.Series(np.asarray(p10[:n_steps], dtype=float)))
+            else:
+                p10_raw_series.append(pd.Series(p50_raw_arr))
+        if any_inverter_p10:
+            self.last_pv_quantiles = {
+                "p50": pd.Series(
+                    self._sum_in_order(p50_raw_series).to_numpy(),
+                    index=self.forecast_dates_tz,
+                ),
+                "p10": pd.Series(
+                    self._sum_in_order(p10_raw_series).to_numpy(),
+                    index=self.forecast_dates_tz,
+                ),
+                "p90": None,
+                "bias": self._parse_pv_quantile_bias(),
+                "source": "external",
+            }
         data = pd.DataFrame(
             {"yhat": self._sum_in_order(series).to_numpy()},
             index=pd.Index(self.forecast_dates_tz, name="ts"),
@@ -1667,10 +1849,11 @@ class Forecast:
             retries.
         :rtype: pd.DataFrame | Literal[False] | None
         """
-        csv_path = self.emhass_conf["data_path"] / csv_path
+        csv_path = state_files.input_dir(self.emhass_conf) / csv_path
         w_forecast_cache_path = os.path.abspath(
             self.emhass_conf["data_path"] / "weather_forecast_data.pkl"
         )
+        self.last_pv_quantiles = {}
         self.logger.info("Retrieving weather forecast data using method = " + method)
         if method == "scrapper":
             self.logger.warning(
@@ -2040,7 +2223,7 @@ class Forecast:
         # do not coincide exactly with the 15-min Open-Meteo grid.
         combined_index = weather.index.union(index)
         aligned = weather.reindex(combined_index)
-        aligned = aligned.interpolate(method="linear", axis=0, limit_direction="both")
+        aligned = aligned.interpolate(method="time", axis=0, limit_direction="both")
         aligned = aligned.reindex(index).ffill().bfill()
         # Rows more than an hour from any real value (outside the retrieved span, or in a gap or
         # null stretch of it) are interpolated or repeat the nearest value: a model fitted on them
@@ -2726,9 +2909,7 @@ class Forecast:
         # Extract target and predictor
         self.logger.debug("adjust_pv_forecast_data_prep using data:\n%s", data)
         if self.logger.isEnabledFor(logging.DEBUG) and not self.dry_run:
-            data.to_csv(
-                self.emhass_conf["data_path"] / "debug-adjust-pv-forecast-data-prep-input-data.csv"
-            )
+            self._debug_csv(data, "debug-adjust-pv-forecast-data-prep-input-data.csv")
 
         P_PV = data[self.var_pv]  # Actual PV production
         p_pv_forecast = data[self.var_pv_forecast]  # Forecasted PV production
@@ -2774,8 +2955,8 @@ class Forecast:
 
         self.logger.debug("adjust_pv_forecast_data_prep output data:\n%s", self.data_adjust_pv)
         if self.logger.isEnabledFor(logging.DEBUG) and not self.dry_run:
-            self.data_adjust_pv.to_csv(
-                self.emhass_conf["data_path"] / "debug-adjust-pv-forecast-data-prep-output-data.csv"
+            self._debug_csv(
+                self.data_adjust_pv, "debug-adjust-pv-forecast-data-prep-output-data.csv"
             )
 
         return self.data_adjust_pv
@@ -2850,8 +3031,12 @@ class Forecast:
             filename = "adjust_pv_regressor.pkl"
             filename_path = self.emhass_conf["data_path"] / filename
             # Whole, so a run loading the model at the same moment never reads half of it.
-            await replace_file(
-                filename_path, pickle.dumps(self.model_adjust_pv, pickle.HIGHEST_PROTOCOL)
+            await state_files.save_signed(
+                self.model_adjust_pv,
+                state_files.KIND_ADJUST_PV,
+                self.emhass_conf,
+                filename_path,
+                self.logger,
             )
 
     def adjust_pv_forecast_predict(self, forecasted_pv: pd.DataFrame) -> pd.DataFrame:
@@ -2927,9 +3112,7 @@ class Forecast:
 
         self.logger.debug("adjust_pv_forecast_predict forecast data:\n%s", forecast_data)
         if self.logger.isEnabledFor(logging.DEBUG) and not self.dry_run:
-            forecast_data.to_csv(
-                self.emhass_conf["data_path"] / "debug-adjust-pv-forecast-predict-forecast-data.csv"
-            )
+            self._debug_csv(forecast_data, "debug-adjust-pv-forecast-predict-forecast-data.csv")
 
         # Return the DataFrame with the adjusted forecast
         return forecast_data
@@ -2991,8 +3174,12 @@ class Forecast:
             df_csv = df_csv.drop(["ts"], axis=1)
         else:
             if not os.path.exists(csv_path):
-                csv_path = self.emhass_conf["data_path"] / csv_path
-            df_csv = pd.read_csv(csv_path, header=None, names=["ts", "yhat"])
+                csv_path = state_files.input_dir(self.emhass_conf) / csv_path
+            df_csv = pd.read_csv(
+                state_files.input_source(self.emhass_conf, csv_path),
+                header=None,
+                names=["ts", "yhat"],
+            )
             # Check if first column is a valid datetime
             first_col = df_csv.iloc[:, 0]
             # utc=True so local ISO timestamps spanning a DST change (two UTC offsets) are
@@ -3004,6 +3191,9 @@ class Forecast:
             else:
                 df_csv.index = forecast_dates_csv
                 df_csv = df_csv.drop(["ts"], axis=1)
+        if df_csv.index.nunique() < 2:
+            # No time step to read from one row: the grid has a single step
+            raise RuntimeParamError(ONE_STEP_FORECAST_REFUSED)
         df_csv = set_df_index_freq(df_csv)
         return df_csv
 
@@ -3061,7 +3251,7 @@ class Forecast:
         """
         if df.index.tz is None or instants.tz is None:
             return df.loc[instants, :].values
-        by_utc = df.set_axis(df.index.tz_convert("UTC"))
+        by_utc = df.set_axis(df.index.tz_convert("UTC"), axis="index")
         return by_utc.loc[instants.tz_convert("UTC"), :].values
 
     def get_forecast_out_from_csv_or_list(
@@ -3311,16 +3501,14 @@ class Forecast:
         # however long the retrieval or the following steps take.
         self._load_observed_until = pd.Timestamp.now(tz="UTC")
         if self.get_data_from_file:
-            filename_path = self.emhass_conf["data_path"] / "test_df_final.pkl"
-            async with aiofiles.open(filename_path, "rb") as inp:
-                content = await inp.read()
-                rh.df_final, days_list, var_list, rh.ha_config = pickle.loads(content)
-                self.var_load = var_list[0]
-                self.retrieve_hass_conf["sensor_power_load_no_var_loads"] = self.var_load
-                var_interp = [var_list[0]]
-                self.var_list = [var_list[0]]
-                rh.var_list = self.var_list
-                self.var_load_new = self.var_load + "_positive"
+            loaded = await state_files.load_history(self.emhass_conf, "test_df_final.pkl")
+            rh.df_final, days_list, var_list, rh.ha_config = loaded
+            self.var_load = var_list[0]
+            self.retrieve_hass_conf["sensor_power_load_no_var_loads"] = self.var_load
+            var_interp = [var_list[0]]
+            self.var_list = [var_list[0]]
+            rh.var_list = self.var_list
+            self.var_load_new = self.var_load + "_positive"
         else:
             days_list = get_days_list(days_min_load_forecast)
             if not await rh.get_data(
@@ -3367,13 +3555,17 @@ class Forecast:
                 df = df.rename(columns={found_col: self.var_load_new})
         return df[[self.var_load_new]]
 
-    async def _get_load_forecast_typical(self) -> pd.DataFrame:
-        """Helper to generate typical load forecast."""
+    async def _get_load_forecast_typical(self) -> pd.DataFrame | Literal[False]:
+        """Helper to generate typical load forecast. False when its data file is refused."""
         model_type = "long_train_data"
-        data_path = self.emhass_conf["data_path"] / str(model_type + ".pkl")
-        async with aiofiles.open(data_path, "rb") as fid:
-            content = await fid.read()
-            data, _, _, _ = pickle.loads(content)
+        try:
+            data, _, _, _ = await state_files.load_history(self.emhass_conf, model_type + ".pkl")
+        except state_files.UntrustedPickle as exc:
+            self.logger.error(
+                "%s. Copy the long_train_data.pkl that ships with EMHASS into the data folder",
+                exc,
+            )
+            return False
         # Handle Stale Headers in PKL file
         if self.var_load not in data.columns:
             self.logger.warning(f"Variable {self.var_load} not found in {model_type}.pkl")
@@ -3410,6 +3602,10 @@ class Forecast:
             else:
                 forecast = pd.concat([forecast, forecast_tmp], axis=0)
         forecast_out = forecast.loc[forecast.index.intersection(self.forecast_dates)]
+        if len(forecast_out) != len(self.forecast_dates):
+            # The 30-minute typical profile, resampled to the step, has no value at some
+            # of the run's forecast times
+            raise RuntimeParamError(TYPICAL_FORECAST_REFUSED)
         forecast_out.index = self.forecast_dates
         forecast_out.index.name = "ts"
         max_power = self.plant_conf["maximum_power_from_grid"]
@@ -3511,9 +3707,13 @@ class Forecast:
                 "The ML forecaster file was not found, please run a model fit method before this predict method"
             )
             return False
-        async with aiofiles.open(filename_path, "rb") as inp:
-            content = await inp.read()
-            return pickle.loads(content)
+        try:
+            return await state_files.load_trusted_file(
+                filename_path, state_files.KIND_MLFORECASTER, self.emhass_conf
+            )
+        except state_files.UntrustedPickle as exc:
+            self.logger.error("%s. Run forecast-model-fit to fit it again", exc)
+            return False
 
     @staticmethod
     def _mlf_window_size(mlf) -> int:
@@ -3728,7 +3928,9 @@ class Forecast:
 
     def _get_load_forecast_csv(self, csv_path: str) -> pd.DataFrame:
         """Helper to retrieve load data from CSV."""
-        df_csv = pd.read_csv(csv_path, header=None, names=["ts", "yhat"])
+        df_csv = pd.read_csv(
+            state_files.input_source(self.emhass_conf, csv_path), header=None, names=["ts", "yhat"]
+        )
         if len(df_csv) < len(self.forecast_dates):
             self.logger.error("Passed data from CSV is not long enough")
             return None
@@ -3801,7 +4003,7 @@ class Forecast:
         :rtype: pd.DataFrame
 
         """
-        csv_path = self.emhass_conf["data_path"] / csv_path
+        csv_path = state_files.input_dir(self.emhass_conf) / csv_path
         # Retrieve Data from Home Assistant if needed
         df = None
         if method == "mlforecaster":
@@ -3824,6 +4026,8 @@ class Forecast:
         # Generate Forecast based on Method
         if method == "typical":
             forecast_out = await self._get_load_forecast_typical()
+            if forecast_out is False:
+                return False
         elif method == "naive":
             forecast_out = self._get_load_forecast_naive(df)
         elif method == "mlforecaster":
@@ -3915,7 +4119,7 @@ class Forecast:
         """
         if df_final.index.dtype != "datetime64[ns, " + str(self.time_zone) + "]":
             df_final.index = df_final.index.astype("datetime64[ns, " + str(self.time_zone) + "]")
-        csv_path = self.emhass_conf["data_path"] / csv_path
+        csv_path = state_files.input_dir(self.emhass_conf) / csv_path
         if method == "hp_hc_periods":
             # The peak periods are wall-clock times on the tariff schedule clock:
             # the site time zone unless tariff_schedule_time_zone says otherwise.
@@ -4010,7 +4214,7 @@ class Forecast:
         """
         if df_final.index.dtype != "datetime64[ns, " + str(self.time_zone) + "]":
             df_final.index = df_final.index.astype("datetime64[ns, " + str(self.time_zone) + "]")
-        csv_path = self.emhass_conf["data_path"] / csv_path
+        csv_path = state_files.input_dir(self.emhass_conf) / csv_path
         if method == "constant":
             df_final[self.var_prod_price] = self.optim_conf["photovoltaic_production_sell_price"]
         elif method == "csv":
@@ -4074,12 +4278,22 @@ class Forecast:
         # Read then close the file BEFORE any _drop_cache below: on Windows a file
         # cannot be unlinked while a handle is still open (PermissionError WinError 32).
         try:
-            async with aiofiles.open(w_forecast_cache_path, "rb") as file:
-                content = await file.read()
+            data = await state_files.load_trusted_file(
+                w_forecast_cache_path, state_files.KIND_WEATHER_CACHE, self.emhass_conf
+            )
         except FileNotFoundError:
             # Removed since the caller saw it, by a run dropping a stale cache: no cache.
             return None
-        data = pickle.loads(content)
+        except state_files.UntrustedPickle as exc:
+            # A cache EMHASS did not sign (an older version's, in a shared data folder):
+            # fetched again and, as the file was there, saved signed for the next run
+            if self.dry_run:
+                self.logger.warning("%s; a dry run does not fetch or save it", exc)
+            else:
+                self.logger.warning("%s; the forecast is fetched again and saved", exc)
+            self._weather_cache_refused = True
+            self._drop_cache(w_forecast_cache_path)
+            return None
         if not isinstance(data, pd.DataFrame) or data.empty:
             self.logger.error("Cache file is corrupt or empty.")
             self.logger.error(
@@ -4152,6 +4366,24 @@ class Forecast:
             return None
         return data
 
+    def _save_weather_cache(self) -> bool:
+        """Whether a fetched forecast is saved to the weather cache: when asked to, or when
+        this run refused a cache it did not sign, so later runs read the new one instead
+        of fetching again. In a shared layout also while the data folder still holds an
+        older version's cache (by name; it is never read): that install used the cache,
+        which is now kept, signed, in the private folder, so the first fetch is saved there
+        and the runs after it read it, as they read the old one before."""
+        if bool(self.params["passed_data"].get("weather_forecast_cache", False)) or bool(
+            getattr(self, "_weather_cache_refused", False)
+        ):
+            return True
+        return state_files.leftover_in_data_folder(self.emhass_conf, "weather_forecast_data.pkl")
+
+    def _debug_csv(self, frame: pd.DataFrame, name: str) -> None:
+        """Write a DEBUG-level CSV file into the folder EMHASS keeps its files in, whole
+        (in a shared layout the private folder, never through a link)."""
+        atomic_write(self.emhass_conf["data_path"] / name, lambda stream: frame.to_csv(stream))
+
     def _drop_cache(self, w_forecast_cache_path) -> None:
         """Delete an unusable weather cache, so the next run fetches afresh.
 
@@ -4181,7 +4413,13 @@ class Forecast:
         if self.dry_run:
             self.logger.info("Dry run: the forecast is not saved to the cache.")
         else:
-            await replace_file(w_forecast_cache_path, pickle.dumps(data))
+            await state_files.save_signed(
+                data,
+                state_files.KIND_WEATHER_CACHE,
+                self.emhass_conf,
+                w_forecast_cache_path,
+                self.logger,
+            )
             if not os.path.isfile(w_forecast_cache_path):
                 self.logger.warning("forecast data could not be saved to file.")
             else:

@@ -1,7 +1,11 @@
+import asyncio
 import logging
+import os
 import pathlib
-import pickle
+import runpy
+import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -9,6 +13,8 @@ import orjson
 import pandas as pd
 
 from emhass import web_server
+
+from .snapshot_state_support import isolated_snapshot_state
 
 # Disable logging propagation to avoid spamming console during tests
 logging.getLogger("quart.app").setLevel(logging.CRITICAL)
@@ -28,58 +34,82 @@ class TestWebServer(unittest.IsolatedAsyncioTestCase):
             "legacy_config_path": pathlib.Path("/tmp/emhass/legacy.yaml"),
             "root_path": pathlib.Path("/tmp/emhass/root"),
         }
-        # Save original config to prevent leaks
-        self.original_conf = web_server.emhass_conf.copy()
-        web_server.emhass_conf = self.mock_conf
-        # Mock params_secrets
-        web_server.params_secrets = {"hass_url": "http://localhost", "long_lived_token": "token"}
-        # Save original handlers to restore later
-        self.original_handlers = web_server.app.logger.handlers[:]
-
-    async def asyncTearDown(self):
-        # Restore original config
-        web_server.emhass_conf = self.original_conf
-        # Restore original log handlers to prevent 'MagicMock' level errors in subsequent tests
-        web_server.app.logger.handlers = self.original_handlers
+        # Each patch is undone after the test, even if setup fails part-way.
+        self.enterContext(patch.object(web_server, "emhass_conf", self.mock_conf))
+        self.enterContext(
+            patch.object(
+                web_server,
+                "params_secrets",
+                {"hass_url": "http://localhost", "long_lived_token": "token"},
+            )
+        )
+        # Restoring the log handlers prevents 'MagicMock' level errors in subsequent tests
+        self.enterContext(
+            patch.object(web_server.app.logger, "handlers", web_server.app.logger.handlers[:])
+        )
+        # params.json and injection_dict.json are written through this (state_files)
+        self.mock_write_private = self.enterContext(
+            patch("emhass.state_files.write_private", new_callable=AsyncMock)
+        )
 
     def test_mark_safe(self):
         self.assertEqual(web_server.mark_safe(None), "")
         self.assertEqual(web_server.mark_safe("<b>test</b>"), "<b>test</b>")
 
-    @patch("emhass.web_server.aiofiles.open")
-    @patch("os.path.exists")
-    async def test_index(self, mock_exists, mock_file):
-        mock_exists.return_value = True
-        mock_data = pickle.dumps({"table1": "<html>table</html>"})
-        f = AsyncMock()
-        f.read.return_value = mock_data
-        mock_file.return_value.__aenter__.return_value = f
+    def _private_folder_with(self, name: str, content: bytes) -> pathlib.Path:
+        """A temporary private folder (the default layout) holding the saved file
+        ``name``, read by the page as the web server reads it (state_files)."""
+        folder = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.mock_conf["data_path"] = folder
+        self.mock_conf["private_path"] = folder
+        (folder / name).write_bytes(content)
+        return folder
+
+    async def test_index(self):
+        # The saved results page (injection_dict.json) is rendered into the page
+        self._private_folder_with(
+            "injection_dict.json",
+            orjson.dumps({"table1": "<table>the saved results table</table>"}),
+        )
         response = await self.client.get("/")
         self.assertEqual(response.status_code, 200)
         result = await response.get_data(as_text=True)
         self.assertIn("EMHASS", result)
+        self.assertIn("<table>the saved results table</table>", result)
 
-    @patch("emhass.web_server.aiofiles.open")
-    @patch("os.path.exists")
-    async def test_configuration(self, mock_exists, mock_file):
-        mock_exists.return_value = True
-        mock_data = pickle.dumps((pathlib.Path("/config"), {"some": "param"}))
-        f = AsyncMock()
-        f.read.return_value = mock_data
-        mock_file.return_value.__aenter__.return_value = f
+    async def test_configuration(self):
+        # The saved params (params.json) are what the page is rendered with
+        saved = {"some": "param"}
+        self._private_folder_with(
+            "params.json", orjson.dumps({"config_path": "/config", "params": saved})
+        )
+        rendered = []
+        real_get_template = web_server.templates.get_template
+
+        class Recording:  # the real template, its render arguments recorded
+            def __init__(self, template):
+                self.template = template
+
+            def render(self, *args, **kwargs):
+                rendered.append(kwargs)
+                return self.template.render(*args, **kwargs)
+
+        def get_template(name):
+            return Recording(real_get_template(name))
+
+        self.enterContext(patch.object(web_server.templates, "get_template", get_template))
         response = await self.client.get("/configuration")
         self.assertEqual(response.status_code, 200)
+        self.assertEqual([kwargs["config"] for kwargs in rendered], [saved])
 
-    @patch("emhass.web_server.aiofiles.open")
-    @patch("os.path.exists")
-    async def test_template_action(self, mock_exists, mock_file):
-        mock_exists.return_value = True
-        mock_data = pickle.dumps({"table1": "data"})
-        f = AsyncMock()
-        f.read.return_value = mock_data
-        mock_file.return_value.__aenter__.return_value = f
+    async def test_template_action(self):
+        self._private_folder_with(
+            "injection_dict.json", orjson.dumps({"table1": "<table>the saved results data</table>"})
+        )
         response = await self.client.get("/template")
         self.assertEqual(response.status_code, 200)
+        result = await response.get_data(as_text=True)
+        self.assertIn("<table>the saved results data</table>", result)
 
     @patch("emhass.web_server.build_config")
     @patch("emhass.web_server.build_params")
@@ -139,7 +169,8 @@ class TestWebServer(unittest.IsolatedAsyncioTestCase):
         mock_p2c.return_value = {"new": "config"}
         response = await self.client.post("/set-config", json={"some": "data"})
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(mock_replace.call_count, 2)  # config.json, then params.pkl
+        self.assertEqual(mock_replace.call_count, 1)  # config.json
+        self.assertEqual(self.mock_write_private.call_count, 1)  # params.json
 
     @patch("emhass.web_server.aiofiles.open")
     @patch("os.path.exists")
@@ -221,7 +252,8 @@ class TestWebServer(unittest.IsolatedAsyncioTestCase):
         }
         response = await self.client.post("/set-config", json={"heat_topology": good_topology})
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(mock_replace.call_count, 2)  # config.json, then params.pkl
+        self.assertEqual(mock_replace.call_count, 1)  # config.json
+        self.assertEqual(self.mock_write_private.call_count, 1)  # params.json
 
     @patch("emhass.web_server.set_input_data_dict")
     @patch("emhass.web_server.perfect_forecast_optim")
@@ -517,6 +549,8 @@ class TestWebServer(unittest.IsolatedAsyncioTestCase):
     async def test_clear_file_log(self, mock_file):
         mock_path = MagicMock()
         web_server.emhass_conf["data_path"] = mock_path
+        # the data folder is the private folder: the file is emptied as before
+        self.enterContext(patch("emhass.state_files.shared_layout", return_value=False))
         mock_file_path = MagicMock()
         mock_path.__truediv__.return_value = mock_file_path
         mock_file_path.exists.return_value = True
@@ -569,23 +603,22 @@ class TestWebServer(unittest.IsolatedAsyncioTestCase):
         triggers a logged error and proceeds with empty runtime parameters.
         """
         mock_path_exists.return_value = True
+        # the saved params, read from params.json as the web server reads it
+        self._private_folder_with(
+            "params.json", orjson.dumps({"config_path": "/config", "params": {"optim_conf": {}}})
+        )
 
         # Mock .read() for everything
         def aiofiles_side_effect(file, mode="r", *args, **kwargs):
             context_mock = AsyncMock()
             file_handle = AsyncMock()
             context_mock.__aenter__.return_value = file_handle
-            filename = str(file)
-            if "params.pkl" in filename:
-                content = pickle.dumps((pathlib.Path("/config"), {"optim_conf": {}}))
-                file_handle.read.return_value = content
-            else:
-                log_content = (
-                    "2024-01-01 12:00:00,000 INFO >> Obtaining params\n"
-                    "2024-01-01 12:00:01,000 INFO >> Setting input data dict\n"
-                    "2024-01-01 12:00:02,000 INFO >> Performing optimization..."
-                )
-                file_handle.read.return_value = log_content
+            log_content = (
+                "2024-01-01 12:00:00,000 INFO >> Obtaining params\n"
+                "2024-01-01 12:00:01,000 INFO >> Setting input data dict\n"
+                "2024-01-01 12:00:02,000 INFO >> Performing optimization..."
+            )
+            file_handle.read.return_value = log_content
             return context_mock
 
         mock_file.side_effect = aiofiles_side_effect
@@ -637,17 +670,16 @@ class TestWebServer(unittest.IsolatedAsyncioTestCase):
     ):
         """Test that sending valid JSON works correctly."""
         mock_path_exists.return_value = True
+        self._private_folder_with(
+            "params.json", orjson.dumps({"config_path": "/config", "params": {"optim_conf": {}}})
+        )
 
         # Reuse side effect
         def aiofiles_side_effect(file, mode="r", *args, **kwargs):
             context_mock = AsyncMock()
             file_handle = AsyncMock()
             context_mock.__aenter__.return_value = file_handle
-            if "params.pkl" in str(file):
-                content = pickle.dumps((pathlib.Path("/config"), {"optim_conf": {}}))
-                file_handle.read.return_value = content
-            else:
-                file_handle.read.return_value = "INFO >> Success"
+            file_handle.read.return_value = "INFO >> Success"
             return context_mock
 
         mock_file.side_effect = aiofiles_side_effect
@@ -699,22 +731,29 @@ class TestWebServer(unittest.IsolatedAsyncioTestCase):
     @patch("os.path.isdir")
     def test_validate_data_path(self, mock_isdir, mock_mkdir):
         root = pathlib.Path("/root")
-        # Case 1: Path exists
+        # Case 1: Path exists (the default layout: DATA_PATH names it)
         web_server.emhass_conf["data_path"] = pathlib.Path("/existing/data")
+        web_server.emhass_conf["private_path"] = pathlib.Path("/existing/data")
+        web_server.emhass_conf.pop("input_path", None)
         mock_isdir.return_value = True
         web_server._validate_data_path(root)
         self.assertEqual(web_server.emhass_conf["data_path"], pathlib.Path("/existing/data"))
         # Case 2: Path missing, fallback to /data/ exists
         web_server.emhass_conf["data_path"] = pathlib.Path("/missing/data")
-        # isdir side effect: First call (check emhass_conf) -> False, Second call (check /data/) -> True
-        mock_isdir.side_effect = [False, True]
+        web_server.emhass_conf["private_path"] = pathlib.Path("/missing/data")
+        # isdir: the data folder -> False, /data/ -> True, then the private folder -> True
+        mock_isdir.side_effect = [False, True, True]
         web_server._validate_data_path(root)
         self.assertEqual(web_server.emhass_conf["data_path"], pathlib.Path("/data"))
+        # the private folder was the data folder, so it follows it
+        self.assertEqual(web_server.emhass_conf["private_path"], pathlib.Path("/data"))
         # Case 3: Path missing, fallback missing -> create root/data
         web_server.emhass_conf["data_path"] = pathlib.Path("/missing/data")
-        mock_isdir.side_effect = [False, False]
+        web_server.emhass_conf["private_path"] = pathlib.Path("/missing/data")
+        mock_isdir.side_effect = [False, False, True]
         web_server._validate_data_path(root)
         self.assertEqual(web_server.emhass_conf["data_path"], root / "data/")
+        self.assertEqual(web_server.emhass_conf["private_path"], root / "data/")
         mock_mkdir.assert_called()
 
     @patch("emhass.web_server.get_websocket_client")
@@ -769,7 +808,7 @@ class TestWebServer(unittest.IsolatedAsyncioTestCase):
         mock_build_config.return_value = False
         with self.assertRaises(Exception) as context:
             await web_server._build_configuration(c_path, l_path, d_path)
-        self.assertTrue("Failed to find default config" in str(context.exception))
+        self.assertIn("Failed to find default config", str(context.exception))
 
     @patch("emhass.web_server.build_secrets", new_callable=AsyncMock)
     @patch("os.getenv")
@@ -795,14 +834,19 @@ class TestWebServer(unittest.IsolatedAsyncioTestCase):
         mock_exists.return_value = False
         result = await web_server._load_injection_dict()
         self.assertIsNone(result)
-        # Test 2: File exists
+        # Test 2: File exists, read and parsed from the private folder
         mock_exists.return_value = True
-        mock_file = AsyncMock()
         mock_data = {"test_injection": "data"}
-        mock_file.read.return_value = pickle.dumps(mock_data)
-        mock_aio_open.return_value.__aenter__.return_value = mock_file
-        result = await web_server._load_injection_dict()
-        self.assertEqual(result, mock_data)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = pathlib.Path(tmp)
+            web_server.emhass_conf["data_path"] = folder
+            web_server.emhass_conf["private_path"] = folder
+            (folder / "injection_dict.json").write_bytes(orjson.dumps(mock_data))
+            result = await web_server._load_injection_dict()
+            self.assertEqual(result, mock_data)
+            # Test 3: not a results page: treated as not there yet
+            (folder / "injection_dict.json").write_bytes(b"[1, 2]")
+            self.assertIsNone(await web_server._load_injection_dict())
 
     @patch("os.path.exists")
     @patch("emhass.web_server.replace_file", new_callable=AsyncMock)
@@ -816,21 +860,21 @@ class TestWebServer(unittest.IsolatedAsyncioTestCase):
         params = await web_server._build_and_save_params(config, "cost", "INFO", c_path)
         self.assertEqual(params["optim_conf"]["costfun"], "cost")
         self.assertEqual(params["optim_conf"]["logging_level"], "INFO")
-        mock_replace.assert_called_once()
+        self.mock_write_private.assert_called_once()
         # Test 2: build_params fails
         mock_build_params.return_value = False
         with self.assertRaises(Exception) as context:
             await web_server._build_and_save_params(config, "cost", "INFO", c_path)
-        self.assertTrue("error has occurred while building params" in str(context.exception))
+        self.assertIn("error has occurred while building params", str(context.exception))
         # Test 3: data_path missing
         mock_build_params.return_value = {"optim_conf": {}}
         mock_os_exists.return_value = False
         with self.assertRaises(Exception) as context:
             await web_server._build_and_save_params(config, "cost", "INFO", c_path)
-        self.assertTrue("missing" in str(context.exception))
+        self.assertIn("missing", str(context.exception))
 
     @patch("emhass.web_server.clear_file_log", new_callable=AsyncMock)
-    @patch("logging.FileHandler")
+    @patch("emhass.web_server._ActionLogHandler")
     @patch("emhass.web_server.app.logger")
     async def test_configure_logging(self, mock_logger, mock_file_handler, mock_clear_log):
         # We test a few logging levels to ensure the if/elif block is fully covered
@@ -852,22 +896,22 @@ class TestWebServer(unittest.IsolatedAsyncioTestCase):
         # Ensure propagate was set to False on the mock, sparing our real logger!
         self.assertFalse(mock_logger.propagate)
 
-    @patch("os.path.exists")
-    @patch("os.listdir")
-    @patch("os.remove")
-    def test_cleanup_entities(self, mock_remove, mock_listdir, mock_exists):
+    def test_cleanup_entities(self):
         # Notice this is a normal `def`, not `async def`, because _cleanup_entities is synchronous
-        # Test 1: Directory doesn't exist
-        mock_exists.return_value = False
-        ent_path = web_server._cleanup_entities()
-        self.assertEqual(ent_path, web_server.emhass_conf["data_path"] / "entities")
-        mock_listdir.assert_not_called()
-        # Test 2: Directory exists, has files
-        mock_exists.return_value = True
-        mock_listdir.return_value = ["sensor1.json", "sensor2.json"]
-        web_server._cleanup_entities()
-        # Should have called remove twice (once for each file)
-        self.assertEqual(mock_remove.call_count, 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            data = pathlib.Path(tmp)
+            web_server.emhass_conf["data_path"] = data
+            web_server.emhass_conf["private_path"] = data
+            # Test 1: Directory doesn't exist
+            ent_path = web_server._cleanup_entities()
+            self.assertEqual(ent_path, data / "entities")
+            self.assertFalse(ent_path.exists())
+            # Test 2: Directory exists, has files: both removed
+            ent_path.mkdir()
+            (ent_path / "sensor1.json").write_text("{}")
+            (ent_path / "sensor2.json").write_text("{}")
+            web_server._cleanup_entities()
+            self.assertEqual(list(ent_path.iterdir()), [])
 
     @patch("emhass.web_server.aiofiles.open")
     @patch("os.path.exists")
@@ -978,20 +1022,9 @@ class TestAPIV1LastRun(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         self.client = web_server.app.test_client()
-        self.original_conf = web_server.emhass_conf.copy()
         self.tmp_path = pathlib.Path(tempfile.mkdtemp())
-        web_server.emhass_conf = {
-            "data_path": self.tmp_path,
-        }
-        from emhass import last_run
-
-        last_run._cache = None
-
-    async def asyncTearDown(self):
-        web_server.emhass_conf = self.original_conf
-        from emhass import last_run
-
-        last_run._cache = None
+        self.enterContext(patch.object(web_server, "emhass_conf", {"data_path": self.tmp_path}))
+        self.enterContext(isolated_snapshot_state())
 
     async def test_api_v1_last_run_no_run(self):
         """GET before any optim returns 200 with status='no-run' and nullable fields."""
@@ -1096,20 +1129,9 @@ class TestAPIV1Plan(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         self.client = web_server.app.test_client()
-        self.original_conf = web_server.emhass_conf.copy()
         self.tmp_path = pathlib.Path(tempfile.mkdtemp())
-        web_server.emhass_conf = {
-            "data_path": self.tmp_path,
-        }
-        from emhass import plan_store
-
-        plan_store._cache = None
-
-    async def asyncTearDown(self):
-        web_server.emhass_conf = self.original_conf
-        from emhass import plan_store
-
-        plan_store._cache = None
+        self.enterContext(patch.object(web_server, "emhass_conf", {"data_path": self.tmp_path}))
+        self.enterContext(isolated_snapshot_state())
 
     async def test_api_v1_plan_no_run(self):
         """GET before any optim returns 200 with status='no-run' and null plan."""
@@ -1164,13 +1186,11 @@ class TestHealthz(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         self.client = web_server.app.test_client()
-        self.original_conf = web_server.emhass_conf.copy()
-        web_server.emhass_conf = {"data_path": pathlib.Path(tempfile.mkdtemp())}
+        self.enterContext(
+            patch.object(web_server, "emhass_conf", {"data_path": pathlib.Path(tempfile.mkdtemp())})
+        )
         # before_serving may not run under test_client(); set boot_ts explicitly
-        web_server.app.config["boot_ts"] = "2026-05-29T08:00:00Z"
-
-    async def asyncTearDown(self):
-        web_server.emhass_conf = self.original_conf
+        self.enterContext(patch.dict(web_server.app.config, {"boot_ts": "2026-05-29T08:00:00Z"}))
 
     def _snap(self, status="ok", ts="2026-05-29T09:55:00Z"):
         return {
@@ -1272,6 +1292,8 @@ class TestBootTs(unittest.IsolatedAsyncioTestCase):
         self, mock_init, _mock_auth
     ):
         mock_init.side_effect = RuntimeError("init boom")
+        # before_serving sets boot_ts; patch.dict removes it again afterwards
+        self.enterContext(patch.dict(web_server.app.config))
         web_server.app.config.pop("boot_ts", None)
         await web_server.before_serving()  # before_serving catches the init error and continues
         boot_ts = web_server.app.config.get("boot_ts")
@@ -1299,6 +1321,698 @@ class TestHealthzSchema(unittest.TestCase):
         # required must list the contract keys, else a property is silently optional
         self.assertTrue(top_level.issubset(schema["required"]))
         self.assertTrue(version_keys.issubset(props["versions"]["required"]))
+
+
+class TestThermalCalibrationAndUiMetadata(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.client = web_server.app.test_client()
+        self.enterContext(
+            patch.dict(web_server.emhass_conf, {"data_path": pathlib.Path("/tmp/test_data")})
+        )
+
+    @patch("emhass.web_server._save_injection_dict", new_callable=AsyncMock)
+    @patch("emhass.web_server.get_injection_dict_thermal_calibration", return_value={"title": "ok"})
+    @patch("emhass.web_server.compute_thermal_model_calibration", new_callable=AsyncMock)
+    @patch("emhass.web_server._load_params_and_runtime", new_callable=AsyncMock)
+    async def test_action_thermal_model_calibration_success_and_error(
+        self, mock_load, mock_calib, mock_inj, mock_save
+    ):
+        mock_load.return_value = ("{}", "profit", "{}")
+        mock_calib.return_value = {"best_params": {}}
+        resp = await self.client.post("/action/thermal-model-calibration", json={})
+        self.assertEqual(resp.status_code, 200)
+        mock_save.assert_awaited_once()
+
+        mock_calib.side_effect = ValueError("bad sense")
+        resp_err = await self.client.post("/action/thermal-model-calibration", json={})
+        self.assertEqual(resp_err.status_code, 400)
+        self.assertIn("bad sense", await resp_err.get_data(as_text=True))
+
+    @patch("emhass.web_server.last_run.read")
+    def test_attach_ui_metadata_populates_load_history_quantiles_and_stages(self, mock_read):
+        idx = pd.date_range("2026-11-19 00:00", periods=4, freq="30min", tz="UTC")
+        opt_res = pd.DataFrame({"P_PV": [0.0, 100.0, 200.0, 0.0]}, index=idx)
+        df_hist = pd.DataFrame(
+            {"sensor.power_load_no_var_loads_positive": [400.0, 420.0, 410.0, 430.0]},
+            index=idx - pd.Timedelta(days=1),
+        )
+
+        class _Fcst:
+            last_pv_quantiles = {
+                "p50": pd.Series([0.0, 100.0, 200.0, 0.0], index=idx),
+                "p10": [0.0, 70.0, 140.0, 0.0],
+                "p90": None,
+                "bias": 0.3,
+                "source": "solcast",
+            }
+
+        # Persisted snapshot from a different action must not override current stage_times
+        mock_read.return_value = {
+            "status": "ok",
+            "action": "old-action",
+            "stage_times": {"pv_forecast": 9.9},
+            "duration_total_seconds": 9.9,
+        }
+        web_server._attach_ui_metadata(
+            opt_res,
+            {
+                "optim_conf": {
+                    "set_use_pv": True,
+                    "set_nodischarge_to_grid": True,
+                    "is_electric_load": [True, False],
+                },
+                "retrieve_hass_conf": {"optimization_time_step": pd.Timedelta(minutes=15)},
+                "df_input_data": df_hist,
+                "fcst": _Fcst(),
+                "stage_times": {"pv_forecast": 0.1, "optim_solve.build": 0.05, "optim_solve": 0.2},
+            },
+            action_name="dayahead-optim",
+        )
+        meta = opt_res.attrs["emhass_ui_meta"]
+        self.assertEqual(meta["optimization_time_step_hours"], 0.25)
+        self.assertEqual(meta["last_run"]["action"], "dayahead-optim")
+        self.assertAlmostEqual(meta["last_run"]["duration_total_seconds"], 0.3, places=4)
+        self.assertIsNotNone(meta["load_history_series"])
+        self.assertEqual(len(meta["pv_quantiles"]["timestamps"]), 4)
+        self.assertIsNone(meta["pv_quantiles"]["p90"])
+
+        # Matching persisted snapshot is reused; numeric step in minutes is also converted
+        mock_read.return_value = {
+            "status": "ok",
+            "action": "dayahead-optim",
+            "stage_times": {"pv_forecast": 0.1},
+            "duration_total_seconds": 0.12,
+        }
+        web_server._attach_ui_metadata(
+            opt_res,
+            {
+                "optim_conf": {},
+                "retrieve_hass_conf": {"optimization_time_step": 30},
+                "stage_times": {"pv_forecast": 0.1},
+            },
+            action_name="dayahead-optim",
+        )
+        meta2 = opt_res.attrs["emhass_ui_meta"]
+        self.assertEqual(meta2["optimization_time_step_hours"], 0.5)
+        self.assertEqual(meta2["last_run"]["duration_total_seconds"], 0.12)
+
+
+class TestRuntimeParametersLog(unittest.IsolatedAsyncioTestCase):
+    """The runtime parameters are logged as JSON, so they can be pasted back into
+    the web UI to replay a run (#468)."""
+
+    BODY = {
+        "load_cost_forecast": [0.3091, 0.3287],
+        "prediction_horizon": 32,
+        "soc_init": 0.43,
+        "set_use_battery": True,
+        "def_total_hours": [0],
+        "sensor_power_load_no_var_loads": "sensor.küche_load",
+        "list_hp_periods": None,
+    }
+
+    async def logged_params(self, body):
+        logger = logging.getLogger("test_runtime_parameters_log")
+        with patch.object(
+            web_server, "_load_params", AsyncMock(return_value=({"optim_conf": {}}, "profit"))
+        ):
+            async with web_server.app.test_request_context(
+                "/action/naive-mpc-optim", method="POST", json=body
+            ):
+                with self.assertLogs(logger, level="INFO") as logs:
+                    await web_server._load_params_and_runtime(
+                        web_server.request, web_server.emhass_conf, logger
+                    )
+        prefix = "Passed runtime parameters: "
+        lines = [r.getMessage() for r in logs.records if r.getMessage().startswith(prefix)]
+        self.assertEqual(len(lines), 1)
+        return lines[0].removeprefix(prefix)
+
+    async def test_runtime_parameters_are_logged_as_json(self):
+        logged = await self.logged_params(self.BODY)
+        self.assertEqual(orjson.loads(logged), self.BODY)
+        self.assertIn('"set_use_battery": true', logged)
+        self.assertIn('"sensor.küche_load"', logged)
+
+    async def test_json_log_line_stays_one_escaped_line(self):
+        hostile = "x\r\nERROR - forged\x1b[31m\x7f  \x85\t\x00‮"
+        logged = await self.logged_params({"note": hostile})
+        self.assertEqual(orjson.loads(logged), {"note": hostile})
+        for special in ("\r", "\n", "\x1b", "\x7f", " ", " ", "\x85", "\t", "\x00"):
+            self.assertNotIn(special, logged)
+        self.assertNotIn("‮", logged)
+
+
+class TestContinualPublishStart(unittest.IsolatedAsyncioTestCase):
+    """The continual_publish loop starts only when it is on in the saved
+    configuration; a runtime false still skips it for that run."""
+
+    RUN_ONLY = "continual_publish is set for this run only"
+
+    async def started(self, saved: bool, runtime: bool) -> bool:
+        params = orjson.dumps({"retrieve_hass_conf": {"continual_publish": saved}}).decode()
+        rh = MagicMock()
+        rh.close = AsyncMock()
+        input_data_dict = {"retrieve_hass_conf": {"continual_publish": runtime}, "rh": rh}
+        with (
+            patch.object(
+                web_server,
+                "_load_params_and_runtime",
+                AsyncMock(return_value=(params, "profit", "{}")),
+            ),
+            patch.object(
+                web_server, "set_input_data_dict", AsyncMock(return_value=input_data_dict)
+            ),
+            patch.object(
+                web_server, "_handle_action_dispatch", AsyncMock(return_value=("ok", 200))
+            ),
+            patch.object(web_server, "check_file_log", AsyncMock(return_value=False)),
+            patch.object(web_server, "continual_publish_thread", []),
+            patch.object(web_server.app, "add_background_task") as add_task,
+        ):
+            async with web_server.app.test_request_context(
+                "/action/publish-data", method="POST", json={}
+            ):
+                response = await web_server._action_call_unlocked("publish-data")
+        self.assertEqual(response.status_code, 200)
+        return add_task.called
+
+    async def test_a_runtime_true_does_not_start_the_loop(self):
+        self.assertFalse(await self.started(saved=False, runtime=True))
+
+    async def test_a_runtime_false_skips_the_loop(self):
+        self.assertFalse(await self.started(saved=True, runtime=False))
+
+    async def test_the_saved_setting_starts_the_loop(self):
+        self.assertTrue(await self.started(saved=True, runtime=True))
+
+    async def logged(self, saved: bool, runtime: bool) -> str:
+        with self.assertLogs(web_server.app.logger, level="INFO") as cm:
+            await self.started(saved=saved, runtime=runtime)
+        return "\n".join(cm.output)
+
+    async def test_a_runtime_true_says_the_loop_needs_the_saved_setting(self):
+        self.assertEqual((await self.logged(saved=False, runtime=True)).count(self.RUN_ONLY), 1)
+
+    async def test_no_run_only_line_when_the_saved_setting_is_on(self):
+        self.assertNotIn(self.RUN_ONLY, await self.logged(saved=True, runtime=True))
+
+    def test_the_saved_setting_is_off_when_absent(self):
+        for params in ({}, {"retrieve_hass_conf": {}}, {"retrieve_hass_conf": None}):
+            with self.subTest(params=params):
+                self.assertFalse(web_server._saved_continual_publish(orjson.dumps(params).decode()))
+
+
+class TestLaunchAddressLog(unittest.IsolatedAsyncioTestCase):
+    """The start-up log names the address the server listens on."""
+
+    async def run_initialize(self, server_ip, gunicorn, ip_env=None):
+        env = {"PORT": "5000", "LOGGING_LEVEL": "INFO"}
+        if ip_env is not None:
+            env["IP"] = ip_env
+        modules = {"gunicorn": MagicMock()} if gunicorn else {}
+        # initialize() sets the level of the app's own logger
+        original_level = web_server.app.logger.level
+        paths = (pathlib.Path("c.json"),) * 6
+        with (
+            patch.dict(sys.modules, modules),
+            patch.dict(os.environ, env),
+            patch.dict(web_server.params_secrets, {"hass_url": "http://ha.invalid:8123"}),
+            patch.dict(web_server.emhass_conf, {"config_path": "c", "data_path": "d"}),
+            patch.object(web_server, "entity_path", pathlib.Path()),
+            patch.object(web_server, "injection_dict", {}),
+            patch.object(web_server, "continual_publish_thread", []),
+            patch.object(web_server, "_setup_paths", AsyncMock(return_value=paths)),
+            patch.object(web_server, "_setup_secrets", AsyncMock(return_value=server_ip)),
+            patch.object(web_server.api_auth, "log_status"),
+            patch.object(
+                web_server, "_build_configuration", AsyncMock(return_value=({}, "profit", "INFO"))
+            ),
+            patch.object(web_server, "_validate_data_path"),
+            patch.object(web_server, "_load_injection_dict", AsyncMock(return_value={})),
+            patch.object(web_server, "_build_and_save_params", AsyncMock(return_value={})),
+            patch.object(web_server, "_configure_logging", AsyncMock()),
+            patch.object(web_server, "_cleanup_entities", return_value=pathlib.Path()),
+            patch.object(web_server, "_initialize_connections", AsyncMock()),
+        ):
+            if not gunicorn:
+                sys.modules.pop("gunicorn", None)
+            if ip_env is None:
+                os.environ.pop("IP", None)
+            try:
+                with self.assertLogs(web_server.app.logger, level="INFO") as cm:
+                    await web_server.initialize({})
+            finally:
+                web_server.app.logger.setLevel(original_level)
+        return [r.getMessage() for r in cm.records if "Launching" in r.getMessage()], [
+            r.getMessage() for r in cm.records if r.levelno == logging.WARNING
+        ]
+
+    async def test_gunicorn_logs_the_ip_env_bind(self):
+        launch, warnings = await self.run_initialize("192.0.2.5", gunicorn=True, ip_env="0.0.0.0")
+        self.assertEqual(launch, ["Launching the emhass webserver at: http://0.0.0.0:5000"])
+        self.assertTrue(any("server_ip is 192.0.2.5" in w for w in warnings), warnings)
+
+    async def test_gunicorn_default_has_no_warning(self):
+        launch, warnings = await self.run_initialize("0.0.0.0", gunicorn=True, ip_env="0.0.0.0")
+        self.assertEqual(launch, ["Launching the emhass webserver at: http://0.0.0.0:5000"])
+        self.assertFalse(any("server_ip" in w for w in warnings), warnings)
+
+    async def test_gunicorn_ip_env_with_server_ip_unset_has_no_warning(self):
+        # server_ip falls back to 0.0.0.0 when it is not set
+        launch, warnings = await self.run_initialize("0.0.0.0", gunicorn=True, ip_env="127.0.0.1")
+        self.assertEqual(launch, ["Launching the emhass webserver at: http://127.0.0.1:5000"])
+        self.assertFalse(any("server_ip" in w for w in warnings), warnings)
+
+    async def test_gunicorn_ip_env_equal_to_server_ip_has_no_warning(self):
+        launch, warnings = await self.run_initialize("192.0.2.5", gunicorn=True, ip_env="192.0.2.5")
+        self.assertEqual(launch, ["Launching the emhass webserver at: http://192.0.2.5:5000"])
+        self.assertFalse(any("server_ip" in w for w in warnings), warnings)
+
+    async def test_gunicorn_without_ip_env_listens_on_all_interfaces(self):
+        launch, warnings = await self.run_initialize("192.0.2.5", gunicorn=True)
+        self.assertEqual(launch, ["Launching the emhass webserver at: http://0.0.0.0:5000"])
+        self.assertTrue(any("server_ip is 192.0.2.5" in w for w in warnings), warnings)
+
+    async def test_gunicorn_empty_ip_env_listens_on_all_interfaces(self):
+        launch, _ = await self.run_initialize("0.0.0.0", gunicorn=True, ip_env="")
+        self.assertEqual(launch, ["Launching the emhass webserver at: http://0.0.0.0:5000"])
+
+    async def test_run_directly_logs_server_ip(self):
+        launch, warnings = await self.run_initialize("127.0.0.1", gunicorn=False)
+        self.assertEqual(launch, ["Launching the emhass webserver at: http://127.0.0.1:5000"])
+        self.assertFalse(any("server_ip" in w for w in warnings), warnings)
+
+
+GUNICORN_CONF = pathlib.Path(web_server.__file__).parents[2] / "gunicorn.conf.py"
+
+
+class TestNoRestartByRequestCount(unittest.TestCase):
+    """The request count takes requests without credentials too, so by default
+    it restarts nothing."""
+
+    def test_no_request_limit_unless_asked_for(self):
+        with patch.dict(os.environ):
+            os.environ.pop("MAX_REQUESTS", None)
+            self.assertEqual(runpy.run_path(str(GUNICORN_CONF))["max_requests"], 0)
+            os.environ["MAX_REQUESTS"] = "500"
+            self.assertEqual(runpy.run_path(str(GUNICORN_CONF))["max_requests"], 500)
+
+    def test_the_uvicorn_worker_gets_a_limit_it_never_reaches(self):
+        try:  # gunicorn cannot be imported on Windows
+            from gunicorn.config import Config
+            from uvicorn.workers import UvicornWorker
+        except ImportError as exc:
+            self.skipTest(f"gunicorn is not importable here: {exc}")
+        with patch.dict(os.environ):
+            os.environ.pop("MAX_REQUESTS", None)
+            conf = runpy.run_path(str(GUNICORN_CONF))
+        # the worker takes over uvicorn's loggers; give them back afterwards
+        for name in ("uvicorn.error", "uvicorn.access"):
+            logger = logging.getLogger(name)
+            self.enterContext(patch.object(logger, "handlers", logger.handlers[:]))
+            self.enterContext(patch.object(logger, "propagate", logger.propagate))
+            self.addCleanup(logger.setLevel, logger.level)
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config()
+            cfg.set("max_requests", conf["max_requests"])
+            cfg.set("max_requests_jitter", conf["max_requests_jitter"])
+            cfg.set("worker_tmp_dir", tmp)
+            worker = UvicornWorker(1, os.getpid(), [], None, 30, cfg, cfg.logger_class(cfg))
+            try:
+                # uvicorn stops a worker once its request count reaches this
+                self.assertEqual(worker.config.limit_max_requests, sys.maxsize)
+            finally:
+                worker.tmp.close()
+
+
+class TestActionLogStaysShort(unittest.TestCase):
+    """The action log is read whole after every action, and only a start of the
+    server empties it: its handler keeps the end of it."""
+
+    def setUp(self):
+        self.enterContext(patch.object(web_server, "ACTION_LOG_MAX_BYTES", 4000))
+        self.enterContext(patch.object(web_server, "ACTION_LOG_KEEP_BYTES", 1000))
+        self.path = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory())) / "log.txt"
+        self.handler = web_server._ActionLogHandler(str(self.path))
+        self.handler.setFormatter(logging.Formatter("%(levelname)s - %(message)s"))
+        self.addCleanup(self.handler.close)
+        self.logger = logging.Logger("action-log-test")
+        self.logger.addHandler(self.handler)
+
+    def test_a_short_log_is_left_alone(self):
+        for number in range(20):
+            self.logger.info("line %03d", number)
+        lines = self.path.read_text().splitlines()
+        self.assertEqual(lines, [f"INFO - line {n:03d}" for n in range(20)])
+
+    def test_past_the_limit_only_whole_lines_from_the_end_are_kept(self):
+        sizes = []
+        for number in range(2000):
+            self.logger.info("line %04d", number)
+            sizes.append(self.path.stat().st_size)
+        self.assertLessEqual(max(sizes), 4000 + len("INFO - line 0000\r\n"))
+        self.assertLess(min(sizes[1000:]), 1100)  # it was cut back, more than once
+        content = self.path.read_bytes()
+        self.assertNotIn(b"\x00", content)  # appended at the new end, no hole left behind
+        lines = content.decode().splitlines()
+        numbers = [int(line.removeprefix("INFO - line ")) for line in lines]
+        # every line kept is whole, in order, and the run ends with the last record
+        self.assertEqual(numbers, list(range(numbers[0], 2000)))
+        self.assertGreater(numbers[0], 0)
+
+    def test_a_newest_record_longer_than_what_is_kept_is_kept_whole(self):
+        for number in range(200):
+            self.logger.info("line %04d", number)
+        self.logger.info(" >> Performing x...")
+        self.logger.error("x" * 6000)
+        lines = self.path.read_text().splitlines()
+        # the record whole, and its action's line with whole lines before it
+        self.assertEqual(lines[-1], "ERROR - " + "x" * 6000)
+        self.assertEqual(lines[-2], "INFO -  >> Performing x...")
+        numbers = [int(line.removeprefix("INFO - line ")) for line in lines[:-2]]
+        self.assertEqual(numbers, list(range(numbers[0], 200)))
+        self.assertLessEqual(len("\n".join(lines[:-1]).encode()) + 2, 1000)
+        self.logger.info("after")  # the next record cuts it, as any other
+        self.assertEqual(self.path.read_text().splitlines(), ["INFO - after"])
+
+    def test_a_long_record_in_a_short_log_keeps_all_before_it(self):
+        self.logger.info("first")
+        self.logger.error("x" * 6000)
+        self.assertEqual(
+            self.path.read_text().splitlines(), ["INFO - first", "ERROR - " + "x" * 6000]
+        )
+
+    def test_a_cut_that_fails_loses_no_record(self):
+        # The cut opens the file again (open_for_update, never through a link in a shared
+        # layout); that open fails
+        with patch.object(
+            web_server._ActionLogHandler, "open_for_update", side_effect=OSError("no")
+        ):
+            for number in range(600):
+                self.logger.info("line %04d", number)
+        self.assertEqual(len(self.path.read_text().splitlines()), 600)
+        self.logger.info("line 0600")  # the next record cuts it
+        lines = self.path.read_text().splitlines()
+        self.assertLess(len(lines), 600)
+        self.assertEqual(lines[-1], "INFO - line 0600")
+
+
+class TestActionLogReaders(unittest.IsolatedAsyncioTestCase):
+    """A read that overlaps a cut of the log can see bytes that do not decode."""
+
+    async def test_undecodable_bytes_do_not_stop_a_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = pathlib.Path(tmp) / web_server.action_log_str
+            log_file.write_bytes(
+                # \x81 decodes neither as UTF-8 nor as cp1252 (Windows' default)
+                b"INFO - web_server -  >> Performing x...\n\x81\xff\nERROR - web_server - boom\n"
+            )
+            with patch.object(web_server, "emhass_conf", {"data_path": pathlib.Path(tmp)}):
+                self.assertTrue(await web_server.check_file_log())
+                self.assertTrue(await web_server.check_file_log(" >> Performing x"))
+                lines = await web_server.grab_log(" >> Performing x")
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(lines[-1], "ERROR - web_server - boom")
+
+
+class TestActionLogCutsAreKnown(unittest.IsolatedAsyncioTestCase):
+    """A cut of the action log can take an action's line, or its error, with an older
+    record. The readers must still see the action's lines and report its error."""
+
+    def setUp(self):
+        self.enterContext(patch.object(web_server, "ACTION_LOG_MAX_BYTES", 4000))
+        self.enterContext(patch.object(web_server, "ACTION_LOG_KEEP_BYTES", 1000))
+        tmp = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(web_server, "emhass_conf", {"data_path": tmp}))
+        self.path = tmp / web_server.action_log_str
+        self.handler = web_server._ActionLogHandler(str(self.path))
+        self.handler.setFormatter(logging.Formatter("%(levelname)s - %(name)s - %(message)s"))
+        self.addCleanup(self.handler.close)
+        self.logger = web_server.app.logger
+        self.enterContext(patch.object(self.logger, "handlers", [self.handler]))
+        self.enterContext(patch.object(self.logger, "propagate", False))
+        self.addCleanup(self.logger.setLevel, self.logger.level)
+        self.set_level(logging.INFO)
+
+    def set_level(self, level):
+        self.logger.setLevel(level)
+        self.handler.setLevel(level)
+
+    async def test_a_long_multi_line_error_is_kept_whole_with_its_action_line(self):
+        for number in range(150):
+            self.logger.info("line %04d", number)
+        self.logger.info(" >> Performing dayahead-optim...")
+        self.logger.error("failed:\n" + "\n".join(f"row {n:02d} " + "v" * 40 for n in range(40)))
+        lines = self.path.read_text().splitlines()
+        self.assertIn("ERROR - emhass.web_server - failed:", lines)
+        self.assertIn("INFO - emhass.web_server -  >> Performing dayahead-optim...", lines)
+        self.assertTrue(await web_server.check_file_log(" >> "))
+        log = await web_server.grab_log(" >> ")
+        self.assertTrue(log[0].endswith(" >> Performing dayahead-optim..."))
+
+    async def test_an_error_after_a_long_record_is_still_reported(self):
+        self.logger.info(" >> Obtaining params: ")
+        self.logger.info("Passed runtime parameters: " + "p" * 6000)
+        self.logger.error("Unable to read the runtime parameters")
+        # the long record went, and the action's line with it
+        self.assertEqual(
+            self.path.read_text().splitlines(),
+            ["ERROR - emhass.web_server - Unable to read the runtime parameters"],
+        )
+        self.assertTrue(await web_server.check_file_log(" >> Obtaining params: "))
+        self.assertEqual(
+            await web_server.grab_log(" >> Obtaining params: "),
+            ["ERROR - emhass.web_server - Unable to read the runtime parameters"],
+        )
+
+    async def test_an_error_cut_by_later_lines_is_still_reported(self):
+        self.cut_after_an_error(" >> Performing x...")
+        self.assertFalse(
+            any(line.startswith("ERROR") for line in self.path.read_text().splitlines())
+        )
+        self.assertTrue(await web_server.check_file_log(" >> "))
+        self.assertTrue(await web_server.check_file_log(" >> Performing x..."))
+        # the next action starts clean
+        self.logger.info(" >> Performing y...")
+        self.logger.info("fine")
+        self.assertFalse(await web_server.check_file_log(" >> "))
+
+    async def test_at_warning_level_an_old_error_fails_no_later_action(self):
+        self.set_level(logging.WARNING)
+        self.logger.error("an old error")
+        for number in range(400):
+            self.logger.warning("warning %04d", number)
+        self.logger.info(" >> Performing x...")  # not written at this level
+        self.assertFalse(await web_server.check_file_log(" >> "))
+        self.assertEqual(await web_server.grab_log(" >> "), [])
+
+    async def test_a_request_s_own_text_is_not_taken_for_an_action_line(self):
+        self.set_level(logging.WARNING)
+        self.logger.warning("Rejected runtime parameter: %r", "x >> y")
+        self.logger.error("an error")
+        for number in range(400):
+            self.logger.warning("warning %04d", number)
+        # a later action, whose own " >> " lines are not written at this level
+        self.logger.info(" >> Obtaining params: ")
+        self.assertFalse(await web_server.check_file_log(" >> "))
+
+    def cut_after_an_error(self, action_line):
+        self.logger.info(action_line)
+        self.logger.error("boom")
+        for number in range(400):
+            self.logger.info("after the error %04d", number)
+
+    async def test_a_ref_that_matches_no_action_line_is_left_as_it_was(self):
+        # weather-forecast-cache's line is worded otherwise than the ref asked for later
+        self.cut_after_an_error(" >> Performing weather forecast, try to caching result")
+        ref = " >> Performing weather-forecast-cache..."
+        self.assertFalse(await web_server.check_file_log(ref))
+        self.assertEqual(await web_server.grab_log(ref), [])
+        self.assertTrue(await web_server.check_file_log(" >> "))
+
+    async def test_a_closed_handler_still_tracks_what_it_writes(self):
+        self.cut_after_an_error(" >> Performing a...")
+        self.assertTrue(await web_server.check_file_log(" >> "))
+        self.handler.close()  # still attached: the next record opens the file again
+        self.logger.info(" >> Performing b...")
+        self.logger.info("fine")
+        self.assertFalse(await web_server.check_file_log(" >> "))
+
+    async def test_a_second_start_replaces_the_handler_of_the_file(self):
+        # python -m emhass.web_server runs initialize() twice
+        with patch.object(web_server.log, "default_handler", logging.NullHandler()):
+            await web_server._configure_logging("INFO")
+            await web_server._configure_logging("INFO")
+        handlers = [h for h in self.logger.handlers if isinstance(h, logging.FileHandler)]
+        for handler in handlers:
+            self.addCleanup(handler.close)
+        self.assertEqual(len(handlers), 1)
+        self.assertIsNot(handlers[0], self.handler)
+        self.cut_after_an_error(" >> Performing x...")
+        lines = self.path.read_text().splitlines()
+        self.assertEqual(lines.count("INFO - emhass.web_server - after the error 0399"), 1)
+        self.assertTrue(await web_server.check_file_log(" >> "))
+
+
+def _scope(path="/healthz", host=b"emhass.local:5000", kind="http"):
+    scope = {
+        "type": kind,
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http" if kind == "http" else "ws",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"x",
+        "root_path": "",
+        "headers": [] if host is None else [(b"host", host)],
+        "client": ("192.0.2.10", 40000),
+        "server": ("192.0.2.1", 5000),
+    }
+    return scope
+
+
+class TestMalformedRequestsAreRefused(unittest.IsolatedAsyncioTestCase):
+    """Requests Quart cannot take in get a 400 before they reach it."""
+
+    async def asyncSetUp(self):
+        self.enterContext(
+            patch.dict(web_server._malformed_log, {"count": 0, "last": float("-inf")})
+        )
+
+    async def call(self, app, scope):
+        sent = []
+        messages = [{"type": "http.request", "body": b"", "more_body": False}]
+
+        async def receive():
+            if messages:
+                return messages.pop()
+            await asyncio.sleep(0)
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            sent.append(message)
+
+        await asyncio.wait_for(app(scope, receive, send), 10)
+        return sent
+
+    async def test_what_quart_fails_on_is_named(self):
+        for scope, problem in [
+            (_scope(path=""), "the request has no path"),
+            (_scope(path="http://["), "the request target is not a valid URL"),
+            (_scope(path="x://["), "the request target is not a valid URL"),
+            (_scope(path="http://[::1"), "the request target is not a valid URL"),
+            (_scope(path="x://\uff20"), "the request target is not a valid URL"),
+            (_scope(path="x://a\uff0fb"), "the request target is not a valid URL"),
+            (_scope(host=b"a..b"), "the Host header is not a valid host name"),
+            (_scope(host=b"a..b:5000"), "the Host header is not a valid host name"),
+            (_scope(host=b"x" * 64 + b".example"), "the Host header is not a valid host name"),
+        ]:
+            with self.subTest(path=scope["path"], host=scope["headers"]):
+                self.assertEqual(web_server._malformed_request(scope), problem)
+
+    async def test_a_long_non_ascii_host_is_left_to_werkzeug_and_costs_nothing(self):
+        # werkzeug takes it as an empty host; IDNA on it would take a quarter second
+        scope = _scope(host=b"\xe9" * 200_000)
+        started = time.perf_counter()
+        self.assertIsNone(web_server._malformed_request(scope))
+        self.assertLess(time.perf_counter() - started, 0.05)
+
+    async def test_ordinary_targets_pass(self):
+        for path in ("/healthz", "/", "http://emhass.local/healthz", "*", "x:"):
+            with self.subTest(path=path):
+                self.assertIsNone(web_server._malformed_request(_scope(path=path)))
+
+    async def test_refusals_stay_out_of_the_action_log_and_are_counted(self):
+        wrapped = web_server._refusing_malformed_requests(AsyncMock())
+        with self.assertNoLogs(web_server.app.logger):
+            with self.assertLogs("uvicorn.error", "WARNING") as first:
+                await self.call(wrapped, _scope(path=""))
+            with self.assertNoLogs("uvicorn.error"):  # within the minute: counted only
+                for _ in range(5):
+                    await self.call(wrapped, _scope(host=b"a..b"))
+            web_server._malformed_log["last"] -= web_server.MALFORMED_LOG_INTERVAL_S
+            with self.assertLogs("uvicorn.error", "WARNING") as later:
+                await self.call(wrapped, _scope(path="http://["))
+        self.assertIn("refused 1 malformed", first.output[0])
+        self.assertIn("refused 6 malformed", later.output[0])
+        self.assertIn("not a valid URL", later.output[0])
+
+    async def test_ordinary_requests_pass(self):
+        for host in (
+            b"emhass.local:5000",
+            b"192.0.2.1",
+            b"[2001:db8::1]:5000",
+            b"homeassistant",
+            b"x" * 63 + b".example",
+            b"",
+            None,
+        ):
+            with self.subTest(host=host):
+                self.assertIsNone(web_server._malformed_request(_scope(host=host)))
+
+    async def test_a_malformed_request_never_reaches_the_app(self):
+        inner = AsyncMock()
+        wrapped = web_server._refusing_malformed_requests(inner)
+        sent = await self.call(wrapped, _scope(path=""))
+        inner.assert_not_awaited()
+        self.assertEqual(sent[0]["type"], "http.response.start")
+        self.assertEqual(sent[0]["status"], 400)
+        self.assertEqual(sent[1]["body"], b"EMHASS >> Bad request: the request has no path.\n")
+        headers = dict(sent[0]["headers"])
+        self.assertEqual(int(headers[b"content-length"]), len(sent[1]["body"]))
+        self.assertEqual(headers[b"x-content-type-options"], b"nosniff")
+
+    async def test_a_malformed_websocket_is_closed(self):
+        inner = AsyncMock()
+        wrapped = web_server._refusing_malformed_requests(inner)
+        sent = await self.call(wrapped, _scope(host=b"a..b", kind="websocket"))
+        inner.assert_not_awaited()
+        self.assertEqual(sent, [{"type": "websocket.close", "code": 1008}])
+
+    async def test_everything_else_goes_through_unchanged(self):
+        inner = AsyncMock()
+        wrapped = web_server._refusing_malformed_requests(inner)
+        scope = _scope()
+        await self.call(wrapped, scope)
+        inner.assert_awaited_once()
+        self.assertIs(inner.await_args.args[0], scope)
+        lifespan = {"type": "lifespan"}
+        await self.call(wrapped, lifespan)
+        self.assertIs(inner.await_args.args[0], lifespan)
+
+    async def test_the_app_is_served_through_it(self):
+        for scope in (_scope(host=b"a..b"), _scope(path="http://[")):
+            with self.subTest(path=scope["path"]):
+                sent = await self.call(web_server.app, scope)
+                self.assertEqual(sent[0]["status"], 400)
+
+
+class TestActionLogHandlerIsUsed(unittest.IsolatedAsyncioTestCase):
+    async def test_the_server_logs_actions_through_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                patch.object(web_server, "emhass_conf", {"data_path": pathlib.Path(tmp)}),
+                patch.object(web_server.app.logger, "handlers", web_server.app.logger.handlers[:]),
+                patch.object(web_server.app.logger, "level", web_server.app.logger.level),
+                patch.object(web_server.app.logger, "propagate", False),
+            ):
+                await web_server._configure_logging("INFO")
+                added = [
+                    h
+                    for h in web_server.app.logger.handlers
+                    if isinstance(h, web_server._ActionLogHandler)
+                ]
+                try:
+                    self.assertEqual(len(added), 1)
+                    self.assertEqual(
+                        pathlib.Path(added[0].baseFilename),
+                        pathlib.Path(tmp) / web_server.action_log_str,
+                    )
+                finally:
+                    for handler in added:
+                        handler.close()
 
 
 if __name__ == "__main__":

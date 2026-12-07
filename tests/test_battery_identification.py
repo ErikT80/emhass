@@ -17,12 +17,15 @@ import os
 import pathlib
 import time
 import unittest
+import unittest.mock
 from datetime import UTC, datetime, timedelta
 
 import numpy as np
 import pandas as pd
+import time_machine
 
 try:
+    from emhass import battery_identification as bi_module
     from emhass.battery_identification import (
         BatteryIdentification,
         BatteryIdentificationResult,
@@ -33,6 +36,14 @@ except ImportError:  # base commit without the feature
     HAVE_FEATURE = False
     BatteryIdentification = None
     BatteryIdentificationResult = None
+    bi_module = None
+
+# Imported on its own, so a base commit without the #1073 fill still runs the
+# estimator tests above; the fill tests then error rather than skip.
+try:
+    from emhass.battery_identification import apply_staleness_fill
+except ImportError:
+    apply_staleness_fill = None
 
 
 def _make_history(
@@ -247,6 +258,58 @@ class TestBatteryIdentification(unittest.TestCase):
                 res = bid.identify(df, self.power_col, self.soc_col, 10000.0)
                 self.assertEqual(res.rte_crosscheck_energy_balance, rte_eb)
                 self.assertEqual(res.status, expected, msg=str(res.messages))
+
+    # -- #1294: the result says when the agreement gate held the fit back ------
+    def test_agreement_hold_flag_set_when_gate_holds(self):
+        # RED-on-base: base has no agreement_hold attribute. The flag is what
+        # the failure recorder carries into last_attempt so the cache-hit path
+        # can stop serving a retained near-ceiling record. It must not leak
+        # into the persisted ok payload shape.
+        df = _make_history(10000.0, 0.988, n_cycles=8)
+        res = self._identify(df)
+        self.assertEqual(res.status, "low_confidence", msg=str(res.messages))
+        self.assertIs(getattr(res, "agreement_hold", None), True)
+        self.assertNotIn("agreement_hold", res.to_dict())
+
+    def test_agreement_hold_flag_false_when_gate_does_not_hold(self):
+        # Counterfactuals: the flag is False (present, not missing) for a fit
+        # the gate did not hold, whatever its status.
+        cases = (
+            # Too few runs for the cross-check: ok, nothing to agree with.
+            ("short_history_ok", _make_history(10000.0, 0.988, n_cycles=7), "ok"),
+            # Below the edge: agreement there is what a healthy fit looks like.
+            ("healthy_ok", _make_history(10000.0, 0.90, n_cycles=8), "ok"),
+            # Held back for another reason (implausibly tight CI).
+            ("other_low_confidence", _make_history(10000.0, 0.90, n_cycles=3), "low_confidence"),
+        )
+        for name, df, expected_status in cases:
+            with self.subTest(case=name):
+                res = self._identify(df)
+                self.assertEqual(res.status, expected_status, msg=str(res.messages))
+                self.assertIs(getattr(res, "agreement_hold", None), False)
+
+    def test_agreement_hold_flag_follows_the_gap_condition(self):
+        # Same near-ceiling fit; only the cross-check gap decides the flag.
+        df = _make_history(10000.0, 0.988, n_cycles=8)
+        for rte_eb, expected in ((0.980, True), (0.977, False)):
+            with self.subTest(rte_eb=rte_eb):
+                bid = BatteryIdentification(self.logger)
+                bid._energy_balance_rte = lambda segments, capacity_wh, v=rte_eb: (v, 8)
+                res = bid.identify(df, self.power_col, self.soc_col, 10000.0)
+                self.assertIs(getattr(res, "agreement_hold", None), expected)
+
+    def test_agreement_hold_flag_set_on_an_already_downgraded_fit(self):
+        # The gate condition alone sets the flag, even when an undefined CI
+        # had already made the fit low_confidence.
+        df = _make_history(10000.0, 0.988, n_cycles=8)
+
+        def _nan_ci(segments, n):
+            return (float("nan"), float("nan")), (float("nan"), float("nan"))
+
+        self.bid._bootstrap_ci = _nan_ci
+        res = self._identify(df)
+        self.assertEqual(res.status, "low_confidence", msg=str(res.messages))
+        self.assertIs(getattr(res, "agreement_hold", None), True)
 
     # -- default-no-op sanity: to_dict is JSON-serialisable scalars -----------
     def test_result_to_dict_is_scalar_json(self):
@@ -586,6 +649,406 @@ class TestIdentifyBatteryOrchestrator(unittest.IsolatedAsyncioTestCase):
             rh3.published,
             "the retained ok record must keep being published across failed attempts",
         )
+
+    # -- #1294: a retained near-ceiling record is not served once a later fit
+    # -- was held back by the #1072 agreement gate, until a fit passes --------
+    _HOLD_LINE = "held back by the agreement check"
+    _SUMMARY_LINE = "identification: capacity"
+
+    @staticmethod
+    def _conf(max_age, tier="suggest"):
+        return {
+            "battery_identification_trust_tier": tier,
+            "battery_identification_model_max_age": max_age,
+        }
+
+    async def _hold_n1(self):
+        """Run 1: 7 runs each way at RTE 0.988 (one-way 0.994), too few for the
+        energy-balance cross-check, so the fit passes and is served. Run 2: 8
+        runs, forced re-fit, held back by the agreement gate; the ok record is
+        kept on disk (#1052). Base-safe: holds on master too."""
+        rh1 = await self._run(self._conf(24), df=_make_history(10000.0, 0.988, n_cycles=7))
+        self.assertIn("sensor.battery_identified_capacity", rh1.published)
+        rh2 = await self._run(self._conf(0), df=_make_history(10000.0, 0.988, n_cycles=8))
+        self.assertEqual(rh2.published, {})
+        payload = json.loads(self._json_path().read_text())
+        self.assertEqual(payload.get("status"), "ok", "the retained record stays on disk")
+        self.assertEqual(payload["last_attempt"]["status"], "low_confidence")
+        return payload
+
+    async def _flagged_n1_seed(self):
+        """An ok record at one-way 0.994 plus a well-formed last_attempt
+        flagged the way the failure recorder writes a gate hold."""
+        await self._run(self._conf(24), df=_make_history(10000.0, 0.988, n_cycles=7))
+        seed = json.loads(self._json_path().read_text())
+        self.assertEqual(seed.get("status"), "ok")
+        self.assertGreater(seed["eta_charge_symmetric"], 0.985)
+        seed["last_attempt"] = {
+            "status": "low_confidence",
+            "attempted_at": datetime.now(UTC).isoformat(),
+            "messages": ["held back by the agreement gate"],
+            "agreement_hold": True,
+        }
+        return seed
+
+    async def _flagged_n2_seed(self, attempt_sensors):
+        self._set_n2_config(["p0", "p1"], ["soc0", "soc1"])
+        near = _make_history(10000.0, 0.988, n_cycles=7).rename(
+            columns={"sensor_power_battery": "p0", "sensor_battery_state_of_charge": "soc0"}
+        )
+        healthy = _make_history(10000.0, 0.90, n_cycles=6).rename(
+            columns={"sensor_power_battery": "p1", "sensor_battery_state_of_charge": "soc1"}
+        )
+        await self._run(self._conf(24), df=pd.concat([near, healthy], axis=1))
+        seed = json.loads(self._json_path().read_text())
+        self.assertEqual(seed["batteries"]["0"]["status"], "ok")
+        self.assertGreater(seed["batteries"]["0"]["eta_charge_symmetric"], 0.985)
+        seed["batteries"]["0"]["last_attempt"] = {
+            "status": "low_confidence",
+            "attempted_at": datetime.now(UTC).isoformat(),
+            "messages": ["held back by the agreement gate"],
+            "sensors": attempt_sensors,
+            "agreement_hold": True,
+        }
+        return seed
+
+    async def _serves(self, payload):
+        """Write ``payload`` (fresh mtime, so a cache hit) and report whether
+        the cache-hit run publishes it."""
+        self._json_path().write_text(json.dumps(payload))
+        rh = await self._run(self._conf(24))
+        self.assertIsNone(self.last_retrieve_sensor_config, "a cache hit never retrieves")
+        return "sensor.battery_identified_capacity" in rh.published
+
+    async def test_n1_retained_near_ceiling_record_not_served_after_agreement_hold(self):
+        """#1294 case 2. RED-on-base: master keeps publishing the retained
+        0.988 record and recommending 0.994 on every cache hit after the gate
+        held the re-fit back. Now the cache hit serves nothing, logs one line
+        saying why, retrieves nothing and writes nothing."""
+        await self._hold_n1()
+        before = self._json_path().read_bytes()
+        mtime_before = self._json_path().stat().st_mtime_ns
+        with self.assertLogs("test_identify_battery", level="INFO") as cm:
+            rh3 = await self._run(self._conf(24), df=_make_history(10000.0, 0.988, n_cycles=8))
+        self.assertEqual(rh3.published, {}, "the held record must not be published")
+        self.assertIsNone(self.last_retrieve_sensor_config, "a held record is not a refit trigger")
+        self.assertFalse(any("recommendation" in m for m in cm.output), msg=cm.output)
+        self.assertFalse(any(self._SUMMARY_LINE in m for m in cm.output), msg=cm.output)
+        self.assertEqual(sum(self._HOLD_LINE in m for m in cm.output), 1, msg=cm.output)
+        self.assertEqual(self._json_path().read_bytes(), before, "a cache hit writes nothing")
+        self.assertEqual(self._json_path().stat().st_mtime_ns, mtime_before)
+        payload = json.loads(before)
+        self.assertEqual(payload.get("status"), "ok", "the record itself is kept (#1052)")
+        self.assertIs(payload["last_attempt"].get("agreement_hold"), True)
+
+    async def test_n1_pre_gate_record_not_served_after_agreement_hold_in_observe(self):
+        """#1294 case 1: an ok record stored before the gate existed, whose
+        own cross-check agrees. It is served until the first re-fit, and once
+        that re-fit is held back by the gate it stops being served, in the
+        observe tier too (there the summary line is the estimate)."""
+        df8 = _make_history(10000.0, 0.988, n_cycles=8)
+        res = BatteryIdentification(self.logger).identify(
+            df8, "sensor_power_battery", "sensor_battery_state_of_charge", 10000.0
+        )
+        pre_gate = res.to_dict()
+        self.assertIsNotNone(pre_gate["round_trip_efficiency"]["crosscheck_energy_balance"])
+        pre_gate["status"] = "ok"
+        pre_gate["messages"] = []
+        pre_gate["fitted_at"] = datetime.now(UTC).isoformat()
+        pre_gate["trust_tier"] = "observe"
+        self._json_path().write_text(json.dumps(pre_gate))
+
+        with self.assertLogs("test_identify_battery", level="INFO") as cm1:
+            await self._run(self._conf(24, tier="observe"), df=df8)
+        self.assertTrue(any(self._SUMMARY_LINE in m for m in cm1.output), "served before a refit")
+
+        await self._run(self._conf(0, tier="observe"), df=df8)
+        with self.assertLogs("test_identify_battery", level="INFO") as cm:
+            rh = await self._run(self._conf(24, tier="observe"), df=df8)
+        self.assertFalse(any(self._SUMMARY_LINE in m for m in cm.output), msg=cm.output)
+        self.assertEqual(sum(self._HOLD_LINE in m for m in cm.output), 1, msg=cm.output)
+        self.assertIsNone(self.last_retrieve_sensor_config)
+        self.assertEqual(rh.published, {})
+
+    async def test_n2_agreement_hold_is_per_battery(self):
+        """Battery 0 at RTE 0.988 is held back on its re-fit; battery 1 is a
+        healthy pack. The next cache hit serves battery 1 only."""
+        self._set_n2_config(["p0", "p1"], ["soc0", "soc1"])
+
+        def _df(n_cycles_0):
+            near = _make_history(10000.0, 0.988, n_cycles=n_cycles_0).rename(
+                columns={"sensor_power_battery": "p0", "sensor_battery_state_of_charge": "soc0"}
+            )
+            healthy = _make_history(10000.0, 0.90, n_cycles=6).rename(
+                columns={"sensor_power_battery": "p1", "sensor_battery_state_of_charge": "soc1"}
+            )
+            return pd.concat([near, healthy], axis=1)
+
+        rh1 = await self._run(self._conf(24), df=_df(7))
+        self.assertIn("sensor.battery_identified_capacity_battery0", rh1.published)
+        await self._run(self._conf(0), df=_df(8))
+        payload = json.loads(self._json_path().read_text())
+        slot0 = payload["batteries"]["0"]
+        self.assertEqual(slot0["status"], "ok")
+        self.assertEqual(slot0["last_attempt"]["status"], "low_confidence")
+        self.assertNotIn("last_attempt", payload["batteries"]["1"])
+
+        before = self._json_path().read_bytes()
+        with self.assertLogs("test_identify_battery", level="INFO") as cm:
+            rh3 = await self._run(self._conf(24), df=_df(8))
+        self.assertIsNone(self.last_retrieve_sensor_config)
+        self.assertEqual(
+            set(rh3.published),
+            {
+                "sensor.battery_identified_capacity_battery1",
+                "sensor.battery_identified_round_trip_efficiency_battery1",
+            },
+        )
+        hold_lines = [m for m in cm.output if self._HOLD_LINE in m]
+        self.assertEqual(len(hold_lines), 1, msg=cm.output)
+        self.assertIn("Battery 0", hold_lines[0])
+        self.assertFalse(any("Battery 0 identification recommendation" in m for m in cm.output))
+        self.assertTrue(any("Battery 1 identification recommendation" in m for m in cm.output))
+        self.assertEqual(self._json_path().read_bytes(), before)
+        slot0 = json.loads(before)["batteries"]["0"]
+        self.assertIs(slot0["last_attempt"].get("agreement_hold"), True)
+        self.assertEqual(slot0["last_attempt"]["sensors"], {"power": "p0", "soc": "soc0"})
+
+    async def test_n1_flagged_attempt_with_record_at_or_below_the_edge_is_served(self):
+        """A gate hold says nothing against a retained record the gate would
+        pass, so a record at or below the 0.985 edge is served as on master."""
+        seed = await self._flagged_n1_seed()
+        for eta in (0.95, 0.985):
+            with self.subTest(eta=eta):
+                self.assertTrue(await self._serves({**seed, "eta_charge_symmetric": eta}))
+
+    async def test_n1_flagged_record_above_the_edge_is_held(self):
+        """Counterfactual for the served cases around it: the same seed with
+        its stored one-way efficiency just above the edge, or as fitted, is
+        held."""
+        seed = await self._flagged_n1_seed()
+        for eta in (0.9851, seed["eta_charge_symmetric"]):
+            with self.subTest(eta=eta):
+                self.assertFalse(await self._serves({**seed, "eta_charge_symmetric": eta}))
+
+    async def test_n1_non_gate_failure_adds_no_hold_key(self):
+        """A failure the gate did not hold (here an implausibly tight CI)
+        writes exactly master's last_attempt keys, and the record is served."""
+        await self._run(self._conf(24), df=self.df_good)
+        await self._run(self._conf(0), df=_make_history(10000.0, 0.90, n_cycles=3))
+        payload = json.loads(self._json_path().read_text())
+        self.assertEqual(payload["last_attempt"]["status"], "low_confidence")
+        self.assertEqual(set(payload["last_attempt"]), {"status", "attempted_at", "messages"})
+        rh = await self._run(self._conf(24))
+        self.assertIn("sensor.battery_identified_capacity", rh.published)
+
+    async def test_n2_non_gate_failure_adds_no_hold_key(self):
+        self._set_n2_config(["p0", "p1"], ["soc0", "soc1"])
+        good = _make_history(10000.0, 0.90, n_cycles=6).rename(
+            columns={"sensor_power_battery": "p0", "sensor_battery_state_of_charge": "soc0"}
+        )
+        shallow = _make_history(10000.0, 0.90, n_cycles=1, soc_low=50.0, soc_high=54.0).rename(
+            columns={"sensor_power_battery": "p1", "sensor_battery_state_of_charge": "soc1"}
+        )
+        await self._run(self._conf(24), df=pd.concat([good, shallow], axis=1))
+        payload = json.loads(self._json_path().read_text())
+        self.assertEqual(
+            set(payload["batteries"]["1"]["last_attempt"]),
+            {"status", "attempted_at", "messages", "sensors"},
+        )
+
+    async def test_n1_passing_fit_after_agreement_hold_is_served(self):
+        """A passing re-fit replaces the whole file, which ends the hold."""
+        await self._hold_n1()
+        rh3 = await self._run(self._conf(0), df=self.df_good)
+        self.assertIn("sensor.battery_identified_capacity", rh3.published)
+        payload = json.loads(self._json_path().read_text())
+        self.assertEqual(payload.get("status"), "ok")
+        self.assertNotIn("last_attempt", payload)
+        rh4 = await self._run(self._conf(24))
+        self.assertIsNone(self.last_retrieve_sensor_config)
+        self.assertIn("sensor.battery_identified_capacity", rh4.published)
+
+    async def test_n1_malformed_hold_data_fails_open(self):
+        """Hand-edited or truncated data never becomes a silent suppression:
+        anything short of a well-formed hold serves the record as on master,
+        without raising."""
+        seed = await self._flagged_n1_seed()
+
+        def attempt(**changes):
+            return {**seed, "last_attempt": {**seed["last_attempt"], **changes}}
+
+        no_eta = {k: v for k, v in seed.items() if k != "eta_charge_symmetric"}
+        variants = {
+            "hold_is_string": attempt(agreement_hold="true"),
+            "hold_is_int": attempt(agreement_hold=1),
+            "attempt_status_empty": attempt(status=""),
+            "attempted_at_unparsable": attempt(attempted_at="not a date"),
+            "attempt_not_a_dict": {**seed, "last_attempt": ["low_confidence"]},
+            "eta_is_string": {**seed, "eta_charge_symmetric": "0.994"},
+            "eta_is_nan": {**seed, "eta_charge_symmetric": float("nan")},
+            "eta_is_inf": {**seed, "eta_charge_symmetric": float("inf")},
+            "eta_is_bool": {**seed, "eta_charge_symmetric": True},
+            "eta_missing": no_eta,
+        }
+        for name, payload in variants.items():
+            with self.subTest(case=name):
+                self.assertTrue(await self._serves(payload))
+
+    async def test_n2_flagged_attempt_for_another_sensor_pair_is_held(self):
+        """At N>1 the flag always means the record's own pair was held (a
+        hold against another pair is never recorded, only carried), so a
+        flagged attempt made against another pair still holds the record."""
+        seed = await self._flagged_n2_seed({"power": "pX", "soc": "socX"})
+        self._json_path().write_text(json.dumps(seed))
+        rh = await self._run(self._conf(24))
+        self.assertIsNone(self.last_retrieve_sensor_config)
+        self.assertNotIn("sensor.battery_identified_capacity_battery0", rh.published)
+        self.assertIn("sensor.battery_identified_capacity_battery1", rh.published)
+
+    async def test_n2_flagged_attempt_for_the_current_sensor_pair_is_held(self):
+        """Same seed with the attempt against the current pair: battery 0 is
+        held and battery 1 is still served."""
+        seed = await self._flagged_n2_seed({"power": "p0", "soc": "soc0"})
+        self._json_path().write_text(json.dumps(seed))
+        rh = await self._run(self._conf(24))
+        self.assertIsNone(self.last_retrieve_sensor_config)
+        self.assertNotIn("sensor.battery_identified_capacity_battery0", rh.published)
+        self.assertIn("sensor.battery_identified_capacity_battery1", rh.published)
+
+    async def test_n1_non_gate_failure_after_agreement_hold_keeps_the_hold(self):
+        """Pins the chosen behaviour: the hold lasts until
+        a fit passes. A later failure for another reason (too few runs, say
+        after a recorder purge) keeps the flag, so the retained record is still
+        not served; the next passing fit ends the hold."""
+        payload = await self._hold_n1()
+        self.assertIs(payload["last_attempt"].get("agreement_hold"), True)
+        shallow = _make_history(10000.0, 0.90, n_cycles=1, soc_low=50.0, soc_high=54.0)
+        await self._run(self._conf(0), df=shallow)
+        payload = json.loads(self._json_path().read_text())
+        self.assertEqual(payload.get("status"), "ok", "the record itself is kept (#1052)")
+        self.assertEqual(payload["last_attempt"]["status"], "insufficient_data")
+        self.assertIs(payload["last_attempt"].get("agreement_hold"), True)
+        with self.assertLogs("test_identify_battery", level="INFO") as cm:
+            rh4 = await self._run(self._conf(24))
+        self.assertIsNone(self.last_retrieve_sensor_config)
+        self.assertEqual(rh4.published, {})
+        self.assertEqual(sum(self._HOLD_LINE in m for m in cm.output), 1, msg=cm.output)
+        rh5 = await self._run(self._conf(0), df=self.df_good)
+        self.assertIn("sensor.battery_identified_capacity", rh5.published)
+        self.assertNotIn("last_attempt", json.loads(self._json_path().read_text()))
+
+    async def test_n1_refit_above_the_ceiling_after_agreement_hold_keeps_the_hold(self):
+        """The likeliest follow-up for a pack the gate held back: the next fit
+        lands above the 0.995 ceiling and is rejected by the sanity check,
+        before the gate runs. That must not bring the retained 0.988 record
+        and its recommendation back."""
+        await self._hold_n1()
+        await self._run(self._conf(0), df=_make_history(10000.0, 0.996, n_cycles=8))
+        payload = json.loads(self._json_path().read_text())
+        self.assertEqual(payload["last_attempt"]["status"], "rejected_sanity_check")
+        self.assertIs(payload["last_attempt"].get("agreement_hold"), True)
+        with self.assertLogs("test_identify_battery", level="INFO") as cm:
+            rh4 = await self._run(self._conf(24))
+        self.assertIsNone(self.last_retrieve_sensor_config)
+        self.assertEqual(rh4.published, {})
+        self.assertFalse(any("recommendation" in m for m in cm.output), msg=cm.output)
+        self.assertEqual(sum(self._HOLD_LINE in m for m in cm.output), 1, msg=cm.output)
+
+    def _n2_df_above_ceiling_b0(self):
+        above = _make_history(10000.0, 0.996, n_cycles=8).rename(
+            columns={"sensor_power_battery": "p0", "sensor_battery_state_of_charge": "soc0"}
+        )
+        healthy = _make_history(10000.0, 0.90, n_cycles=6).rename(
+            columns={"sensor_power_battery": "p1", "sensor_battery_state_of_charge": "soc1"}
+        )
+        return pd.concat([above, healthy], axis=1)
+
+    async def test_n2_failure_after_agreement_hold_keeps_the_hold_for_the_same_pair(self):
+        """At N>1 the flag is carried through a later failure for another
+        reason when that attempt used the same sensor pair."""
+        seed = await self._flagged_n2_seed({"power": "p0", "soc": "soc0"})
+        self._json_path().write_text(json.dumps(seed))
+        await self._run(self._conf(0), df=self._n2_df_above_ceiling_b0())
+        attempt = json.loads(self._json_path().read_text())["batteries"]["0"]["last_attempt"]
+        self.assertEqual(attempt["status"], "rejected_sanity_check")
+        self.assertIs(attempt.get("agreement_hold"), True)
+        rh = await self._run(self._conf(24))
+        self.assertIsNone(self.last_retrieve_sensor_config)
+        self.assertNotIn("sensor.battery_identified_capacity_battery0", rh.published)
+        self.assertIn("sensor.battery_identified_capacity_battery1", rh.published)
+
+    async def test_n2_carried_hold_is_kept_whatever_pair_the_flagged_attempt_used(self):
+        """A flagged attempt recorded against another pair is a carried hold
+        of the record's own pair, so a later failure for another reason
+        against the record's pair keeps it."""
+        seed = await self._flagged_n2_seed({"power": "pX", "soc": "socX"})
+        self._json_path().write_text(json.dumps(seed))
+        await self._run(self._conf(0), df=self._n2_df_above_ceiling_b0())
+        attempt = json.loads(self._json_path().read_text())["batteries"]["0"]["last_attempt"]
+        self.assertEqual(attempt["status"], "rejected_sanity_check")
+        self.assertIs(attempt.get("agreement_hold"), True)
+        rh = await self._run(self._conf(24))
+        self.assertIsNone(self.last_retrieve_sensor_config)
+        self.assertNotIn("sensor.battery_identified_capacity_battery0", rh.published)
+        self.assertIn("sensor.battery_identified_capacity_battery1", rh.published)
+
+    def _n2_df_b0_on(self, power_col, soc_col, eta, n_cycles):
+        b0 = _make_history(10000.0, eta, n_cycles=n_cycles).rename(
+            columns={"sensor_power_battery": power_col, "sensor_battery_state_of_charge": soc_col}
+        )
+        healthy = _make_history(10000.0, 0.90, n_cycles=6).rename(
+            columns={"sensor_power_battery": "p1", "sensor_battery_state_of_charge": "soc1"}
+        )
+        return pd.concat([b0, healthy], axis=1)
+
+    def _n2_last_attempt_b0(self):
+        return json.loads(self._json_path().read_text())["batteries"]["0"]["last_attempt"]
+
+    async def test_n2_hold_survives_a_sensor_pair_round_trip(self):
+        """Hold on pair A, the list edited to pair B where a fit fails for
+        another reason, then edited back to A where a fit fails for another
+        reason again: the A record is still not served."""
+        seed = await self._flagged_n2_seed({"power": "p0", "soc": "soc0"})
+        seed["batteries"]["0"]["fitted_at"] = (datetime.now(UTC) - timedelta(hours=30)).isoformat()
+        self._json_path().write_text(json.dumps(seed))
+        self._set_n2_config(["pB", "p1"], ["socB", "soc1"])
+        await self._run(self._conf(24), df=self._n2_df_b0_on("pB", "socB", 0.996, 8))
+        attempt = self._n2_last_attempt_b0()
+        self.assertEqual(attempt["sensors"], {"power": "pB", "soc": "socB"})
+        self.assertIs(attempt.get("agreement_hold"), True, "carried through pair B")
+        self._set_n2_config(["p0", "p1"], ["soc0", "soc1"])
+        await self._run(self._conf(24), df=self._n2_df_b0_on("p0", "soc0", 0.996, 8))
+        attempt = self._n2_last_attempt_b0()
+        self.assertEqual(attempt["status"], "rejected_sanity_check")
+        self.assertIs(attempt.get("agreement_hold"), True, "carried back on pair A")
+        rh = await self._run(self._conf(24))
+        self.assertIsNone(self.last_retrieve_sensor_config)
+        self.assertNotIn("sensor.battery_identified_capacity_battery0", rh.published)
+        self.assertIn("sensor.battery_identified_capacity_battery1", rh.published)
+
+    async def test_n2_gate_hold_on_another_pair_does_not_suppress_the_record(self):
+        """Counterfactual for the test above: the record was never held, and a
+        gate hold against pair B is not recorded, so after the edit back to A
+        and a failure for another reason the A record is served."""
+        seed = await self._flagged_n2_seed({"power": "p0", "soc": "soc0"})
+        del seed["batteries"]["0"]["last_attempt"]
+        seed["batteries"]["0"]["fitted_at"] = (datetime.now(UTC) - timedelta(hours=30)).isoformat()
+        self._json_path().write_text(json.dumps(seed))
+        self._set_n2_config(["pB", "p1"], ["socB", "soc1"])
+        await self._run(self._conf(24), df=self._n2_df_b0_on("pB", "socB", 0.988, 8))
+        attempt = self._n2_last_attempt_b0()
+        self.assertEqual(attempt["status"], "low_confidence")
+        self.assertNotIn("agreement_hold", attempt)
+        self._set_n2_config(["p0", "p1"], ["soc0", "soc1"])
+        await self._run(self._conf(24), df=self._n2_df_b0_on("p0", "soc0", 0.996, 8))
+        attempt = self._n2_last_attempt_b0()
+        self.assertEqual(attempt["status"], "rejected_sanity_check")
+        self.assertNotIn("agreement_hold", attempt)
+        rh = await self._run(self._conf(24))
+        self.assertIsNone(self.last_retrieve_sensor_config)
+        self.assertIn("sensor.battery_identified_capacity_battery0", rh.published)
+        self.assertIn("sensor.battery_identified_capacity_battery1", rh.published)
 
     async def test_missing_sensor_columns_is_graceful(self):
         bad = self.df_good.rename(columns={"sensor_power_battery": "something_else"})
@@ -1322,6 +1785,214 @@ class TestIsModelOutdatedLabel(unittest.TestCase):
         self.assertTrue(any("Battery identification model" in m for m in cm.output))
 
 
+# -- #1360: websocket statistics gaps reach the estimator ------------------------
+_WS_POWER, _WS_SOC, _WS_LOAD = "sensor.batt_power", "sensor.batt_soc", "sensor.load"
+_WS_CAPACITY_WH = 10000.0
+_WS_ETA = 0.97  # one-way, so the true round-trip efficiency is 0.9409
+
+
+def _ws_truth(seed: int, days: int = 10) -> pd.DataFrame:
+    """
+    One-minute truth for a 10 kWh pack: one charge leg (01:00-05:00 UTC) and one
+    discharge leg (17:00-21:00 UTC) a day, scaled per day, with charging stopping
+    at 95 % SoC and discharging at 8 %. This is the #1360 probe's generator with
+    the per-minute draws taken in one call (same random stream), so a seed gives
+    the same history the probe sweep used.
+    """
+    rng = np.random.default_rng(seed)
+    scale = rng.uniform(0.7, 1.0, days)
+    noise = rng.normal(0.0, 10.0, days * 1440)
+    minute = np.arange(days * 1440)
+    hour = (minute % 1440) // 60
+    day_scale = scale[minute // 1440]
+    planned = np.where(
+        (hour >= 1) & (hour < 5),
+        2000.0 * day_scale,
+        np.where((hour >= 17) & (hour < 21), -1800.0 * day_scale, 0.0),
+    )
+    power = np.empty(len(minute))
+    soc_out = np.empty(len(minute))
+    soc = 20.0
+    for i, p in enumerate(planned.tolist()):
+        if (p > 0 and soc >= 95) or (p < 0 and soc <= 8):
+            p = 0.0
+        stored = p * _WS_ETA if p > 0 else p / _WS_ETA
+        soc += stored / 60 / _WS_CAPACITY_WH * 100
+        power[i] = p
+        soc_out[i] = soc
+    idx = pd.date_range("2026-10-01", periods=len(minute), freq="1min", tz="UTC")
+    df = pd.DataFrame({_WS_POWER: power + noise, _WS_SOC: soc_out}, index=idx)
+    df[_WS_LOAD] = 500.0 + 100.0 * np.sin(minute / 240.0)
+    return df
+
+
+def _ws_statistics(df_1min: pd.DataFrame, outages: list[tuple[str, str]]) -> dict:
+    """
+    Turn one-minute truth into what the HA websocket returns for 5-minute
+    statistics, with no rows at all inside each ``(start, end)`` outage.
+    """
+    five = df_1min.resample("5min").mean()
+    keep = np.ones(len(five), dtype=bool)
+    for start, end in outages:
+        keep &= ~((five.index >= pd.Timestamp(start)) & (five.index < pd.Timestamp(end)))
+    five = five[keep]
+    starts_ms = (five.index.as_unit("ns").asi8 // 1_000_000).tolist()
+    return {
+        col: [{"start": ms, "mean": float(v)} for ms, v in zip(starts_ms, five[col], strict=True)]
+        for col in five.columns
+    }
+
+
+@unittest.skipUnless(
+    HAVE_FEATURE and HAVE_CL, "battery_identification/command_line not present (base commit)"
+)
+class TestWebsocketGapsReachIdentify(unittest.IsolatedAsyncioTestCase):
+    """
+    #1360: on the websocket path a stretch with no statistics rows has to reach
+    battery identification as a gap, as it does on REST, not as a flat line
+    forward-filled from the last bucket.
+    """
+
+    def setUp(self):
+        self.logger = logging.getLogger("test_battery_id_websocket")
+        self.retrieve_hass_conf = {
+            "historic_days_to_retrieve": 10,
+            "optimization_time_step": pd.Timedelta("30min"),
+            "sensor_power_load_no_var_loads": _WS_LOAD,
+            "sensor_power_battery": _WS_POWER,
+            "sensor_battery_state_of_charge": _WS_SOC,
+            "load_negative": False,
+            "set_zero_min": True,
+            "sensor_replace_zero": ["sensor.power_photovoltaics", "sensor.p_pv_forecast"],
+            "sensor_linear_interp": ["sensor.power_photovoltaics", _WS_LOAD],
+        }
+
+    async def _retrieve(self, stats: dict, retrieve_hass_conf: dict) -> pd.DataFrame:
+        """battery_id retrieval through the real entry point, websocket client faked."""
+        rh = command_line.RetrieveHass(
+            "http://ha.invalid:8123",
+            "token",
+            pd.Timedelta("30min"),
+            "UTC",
+            {"retrieve_hass_conf": {"use_websocket": True}},
+            {},
+            self.logger,
+        )
+        client = unittest.mock.MagicMock()
+        client.get_statistics = unittest.mock.AsyncMock(return_value=stats)
+        # The clock just after the last row's day, so the requested days hold the rows:
+        # rows dated outside the requested period are not used.
+        last = max(row["start"] for rows in stats.values() for row in rows)
+        now = pd.Timestamp(last, unit="ms", tz="UTC").floor("D") + pd.Timedelta("1D30min")
+        with (
+            time_machine.travel(now.to_pydatetime(), tick=False),
+            unittest.mock.patch(
+                "emhass.retrieve_hass.get_websocket_client",
+                new=unittest.mock.AsyncMock(return_value=client),
+            ),
+            unittest.mock.patch.object(
+                command_line.RetrieveHass,
+                "_get_data_rest_api",
+                new=unittest.mock.AsyncMock(return_value=False),
+            ),
+        ):
+            ok, df, _ = await command_line.retrieve_home_assistant_data(
+                "battery_id",
+                False,
+                retrieve_hass_conf,
+                {"set_use_pv": False},
+                rh,
+                {},
+                None,
+                self.logger,
+            )
+        self.assertTrue(ok, "websocket battery_id retrieval failed")
+        return df
+
+    def _fit(self, df: pd.DataFrame):
+        return BatteryIdentification(
+            self.logger, time_step=self.retrieve_hass_conf["optimization_time_step"]
+        ).identify(df, _WS_POWER, _WS_SOC, _WS_CAPACITY_WH)
+
+    @staticmethod
+    def _is_right(result) -> bool:
+        return (
+            result.status == "ok"
+            and abs(result.capacity_wh - _WS_CAPACITY_WH) / _WS_CAPACITY_WH <= 0.05
+            and abs(result.round_trip_efficiency - _WS_ETA**2) <= 0.03
+        )
+
+    async def test_short_outage_does_not_bias_the_fit(self):
+        """
+        Seed 1001 of the probe's "one 3 h outage" row: the outage covers the end of
+        a charge leg and the idle stretch after it. Held through the outage, the
+        last charging bucket counts as charge energy that never reached the pack,
+        and the fit comes back ok with RTE about 0.87 against a true 0.94.
+        """
+        stats = _ws_statistics(
+            _ws_truth(1001), [("2026-10-03 03:25+00:00", "2026-10-03 06:25+00:00")]
+        )
+        df = await self._retrieve(stats, dict(self.retrieve_hass_conf))
+
+        # Counterfactual: the same frame held through the outage, the way the
+        # websocket path built it before #1360, must not fit right. If it did,
+        # this scenario would no longer tell the two behaviours apart.
+        held = self._fit(df.ffill())
+        self.assertFalse(
+            self._is_right(held),
+            f"scenario no longer discriminates: held frame fits {held.status}, "
+            f"capacity {held.capacity_wh}, RTE {held.round_trip_efficiency}",
+        )
+
+        result = self._fit(df)
+        self.assertEqual(result.status, "ok", result.messages)
+        self.assertLessEqual(
+            abs(result.capacity_wh - _WS_CAPACITY_WH) / _WS_CAPACITY_WH, 0.05, result
+        )
+        self.assertLessEqual(abs(result.round_trip_efficiency - _WS_ETA**2), 0.03, result)
+
+        # The outage reaches the estimator as a gap: buckets 03:30 to 05:30 had no
+        # statistics rows. 03:00 and 06:00 each still hold some rows, so they keep a value.
+        gap = df.loc["2026-10-03 03:30+00:00":"2026-10-03 05:30+00:00", [_WS_POWER, _WS_SOC]]
+        self.assertEqual(len(gap), 5)
+        self.assertTrue(gap.isna().all().all(), gap)
+        self.assertFalse(df.drop(gap.index)[[_WS_POWER, _WS_SOC]].isna().any().any())
+
+    async def test_two_batteries_keep_their_own_gaps(self):
+        """N>1 shares one retrieval: each battery's outage stays a gap in its columns."""
+        p2, s2 = "sensor.batt2_power", "sensor.batt2_soc"
+        truth = _ws_truth(1001, days=1)
+        truth[p2] = truth[_WS_POWER] * 0.5
+        truth[s2] = truth[_WS_SOC]
+        stats = _ws_statistics(truth, [])
+        # Battery 1 drops out 02:00-03:00, battery 2 drops out 10:00-11:00.
+        for cols, start, end in (
+            ((_WS_POWER, _WS_SOC), "2026-10-01 02:00+00:00", "2026-10-01 03:00+00:00"),
+            ((p2, s2), "2026-10-01 10:00+00:00", "2026-10-01 11:00+00:00"),
+        ):
+            lo = pd.Timestamp(start).value // 1_000_000
+            hi = pd.Timestamp(end).value // 1_000_000
+            for col in cols:
+                stats[col] = [row for row in stats[col] if not lo <= row["start"] < hi]
+        conf = dict(self.retrieve_hass_conf)
+        conf["historic_days_to_retrieve"] = 1
+        conf["sensor_power_battery"] = [_WS_POWER, p2]
+        conf["sensor_battery_state_of_charge"] = [_WS_SOC, s2]
+
+        df = await self._retrieve(stats, conf)
+
+        utc = df.index.tz_convert("UTC")
+        expected = {
+            _WS_POWER: ["2026-10-01 02:00", "2026-10-01 02:30"],
+            _WS_SOC: ["2026-10-01 02:00", "2026-10-01 02:30"],
+            p2: ["2026-10-01 10:00", "2026-10-01 10:30"],
+            s2: ["2026-10-01 10:00", "2026-10-01 10:30"],
+        }
+        for col, buckets in expected.items():
+            nan_at = [ts.strftime("%Y-%m-%d %H:%M") for ts in utc[df[col].isna()]]
+            self.assertEqual(nan_at, buckets, col)
+
+
 @unittest.skipUnless(HAVE_FEATURE, "battery_identification feature not present (base commit)")
 class TestGapHandling(unittest.TestCase):
     """
@@ -1629,6 +2300,814 @@ class TestGapHandling(unittest.TestCase):
                 "charge",
                 "sign convention must be detected from real steps, not the gap step",
             )
+
+
+_STEP = pd.Timedelta("30min")
+_P, _S, _L = "sensor.batt_power", "sensor.batt_soc", "sensor.load"
+
+
+def _fast_counts(last):
+    """Readings per bucket for sensors that report faster than the step: two in
+    every bucket that has a real state, none elsewhere."""
+    return {k: v.notna().astype("int64") * 2 for k, v in last.items()}
+
+
+def _fill_case(power_last, soc_last, power_df=None, soc_df=None, tz="Europe/Paris", load_last=None):
+    """A frame on a 30-min grid plus the aux series the REST retrieval records for it.
+
+    ``*_last`` are the per-bucket last real states (NaN = no real recorded
+    state in that bucket); ``*_df`` are the frame values (bucket means; they
+    default to the last states). The aux is indexed in UTC like the retrieval
+    records it, while the frame is converted to a local zone like prepare_data
+    leaves it, so every test also covers the instant-based alignment. The load
+    sensor has a reading in every bucket unless ``load_last`` says otherwise, so
+    by default the recorder was running throughout.
+    """
+    n = len(power_last)
+    idx = pd.date_range("2026-03-02 00:00", periods=n, freq=_STEP, tz="UTC")
+    power_df = power_last if power_df is None else power_df
+    soc_df = soc_last if soc_df is None else soc_df
+    df = pd.DataFrame(
+        {_P: np.asarray(power_df, dtype=float), _S: np.asarray(soc_df, dtype=float)}, index=idx
+    )
+    if tz is not None:
+        df.index = df.index.tz_convert(tz)
+    load_last = [500.0] * n if load_last is None else load_last
+    last = {
+        _P: pd.Series(np.asarray(power_last, dtype=float), index=idx),
+        _S: pd.Series(np.asarray(soc_last, dtype=float), index=idx),
+        _L: pd.Series(np.asarray(load_last, dtype=float), index=idx),
+    }
+    return df, last, idx
+
+
+NAN = float("nan")
+
+
+class TestStalenessFill(unittest.TestCase):
+    """Staleness-aware fill of short battery sensor silences (#1073)."""
+
+    def setUp(self):
+        self.logger = logging.getLogger("test_staleness_fill")
+
+    def _fill(self, df, last, markers=None, step=_STEP, counts=None):
+        counts = _fast_counts(last) if counts is None else counts
+        return apply_staleness_fill(
+            df, _P, _S, last, markers or {}, step, self.logger, row_counts=counts
+        )
+
+    def _assert_untouched(self, out, df):
+        pd.testing.assert_frame_equal(out, df)
+
+    # -- a short bounded silence is held at the last raw state ---------------
+    def test_short_silence_held_at_last_raw_state_not_mean_or_bridge(self):
+        """The bucket before the silence holds a transition (raw
+        rows 1000 W then 3500 W, mean 2250 W); the sensor then stayed at
+        3500 W for two empty buckets. The fill must write 3500 W, not the
+        bucket mean and not the straight line the trapezoid draws today, and
+        the segment throughput must change by exactly that."""
+        power_last = [0, 0, 3500, NAN, NAN, 3600, 3600, 3600, 0, 0]
+        power_df = [0, 0, 2250, NAN, NAN, 3600, 3600, 3600, 0, 0]
+        soc = [20, 20, 22, 28, 34, 40, 46, 52, 52, 52]
+        df, last, _ = _fill_case(power_last, soc, power_df=power_df)
+        out = self._fill(df, last)
+        np.testing.assert_array_equal(out[_P].to_numpy()[3:5], [3500.0, 3500.0])
+        # Everything else is untouched, and the input frame is not mutated.
+        np.testing.assert_array_equal(
+            np.delete(out[_P].to_numpy(), [3, 4]), np.delete(power_df, [3, 4])
+        )
+        np.testing.assert_array_equal(out[_S].to_numpy(), np.asarray(soc, dtype=float))
+        self.assertTrue(df[_P].iloc[3:5].isna().all(), "the input frame must not be mutated")
+
+        bid = BatteryIdentification(self.logger, time_step=_STEP)
+        before = bid._segment(df, _P, _S)
+        after = bid._segment(out, _P, _S)
+        self.assertEqual(len(before), 1)
+        self.assertEqual(len(after), 1)
+        # Trapezoid over 0.5 h steps. Unfilled: 2250 -> 3600 bridged across
+        # 1.5 h, then two 3600 W steps. Filled: 2250 -> 3500, two held steps at
+        # 3500 W into 3600 W, then the same two 3600 W steps.
+        self.assertAlmostEqual(before[0].throughput_wh, 4387.5 + 1800 + 1800)
+        self.assertAlmostEqual(after[0].throughput_wh, 1437.5 + 1750 + 1775 + 1800 + 1800)
+        self.assertEqual((after[0].start, after[0].end), (before[0].start, before[0].end))
+
+    def test_one_bucket_silence_filled(self):
+        df, last, _ = _fill_case([100, 200, NAN, 400], [10, 20, 30, 40])
+        out = self._fill(df, last)
+        self.assertEqual(out[_P].iloc[2], 200.0)
+
+    def test_soc_silence_filled_too(self):
+        df, last, _ = _fill_case([100, 200, 300, 400, 500], [10, 20, NAN, NAN, 50])
+        out = self._fill(df, last)
+        np.testing.assert_array_equal(out[_S].to_numpy(), [10, 20, 20, 20, 50])
+
+    # -- length, bounds, never partial ----------------------------------------
+    def test_run_of_h_plus_one_untouched(self):
+        df, last, _ = _fill_case([100, 200, NAN, NAN, NAN, 600], [10, 20, 30, 40, 50, 60])
+        self._assert_untouched(self._fill(df, last), df)
+
+    def test_long_run_never_partially_filled(self):
+        df, last, _ = _fill_case([100] + [NAN] * 7 + [900], list(range(9)))
+        out = self._fill(df, last)
+        self.assertTrue(out[_P].iloc[1:8].isna().all(), "a long silence must stay whole")
+
+    def test_leading_and_trailing_runs_untouched(self):
+        df, last, _ = _fill_case([NAN, NAN, 300, 400, NAN, NAN], [10, 20, 30, 40, 50, 60])
+        self._assert_untouched(self._fill(df, last), df)
+
+    def test_synthetic_start_row_bucket_counts_inside_a_run(self):
+        """A bucket holding only Home Assistant's start-of-day row has a value in
+        the frame but no real recorded state: it is part of the run, so a
+        one-bucket run around it is filled (overwriting the carried value) ..."""
+        df, last, _ = _fill_case(
+            [100, 200, NAN, 400], [10, 20, 30, 40], power_df=[100, 200, 180, 400]
+        )
+        out = self._fill(df, last)
+        self.assertEqual(out[_P].iloc[2], 200.0)
+
+    def test_synthetic_start_row_bucket_is_never_a_bound(self):
+        """... and it never splits a longer silence into two short ones:
+        1 empty + synthetic + 1 empty = a run of 3, left exactly as it was."""
+        df, last, _ = _fill_case(
+            [100, NAN, NAN, NAN, 500],
+            [10, 20, 30, 40, 50],
+            power_df=[100, NAN, 180, NAN, 500],
+        )
+        self._assert_untouched(self._fill(df, last), df)
+
+    def test_bucket_with_value_but_no_real_state_is_overwritten_only_in_a_qualifying_run(self):
+        """A run is defined by the aux series, not by frame NaNs: a value
+        prepare_data put there (sensor_linear_interp) is replaced by the held
+        state inside a qualifying run and left alone outside one."""
+        df, last, _ = _fill_case(
+            [100, NAN, NAN, 400, NAN, NAN, NAN, 800],
+            [10, 20, 30, 40, 50, 60, 70, 80],
+            power_df=[100, 200, 300, 400, 500, 600, 700, 800],
+        )
+        out = self._fill(df, last)
+        np.testing.assert_array_equal(out[_P].to_numpy(), [100, 100, 100, 400, 500, 600, 700, 800])
+
+    # -- markers ------------------------------------------------------
+    def _marker_case(self):
+        # power silent at buckets 3-4 (bounds 2 and 5), soc silent at 3-4 too
+        df, last, idx = _fill_case(
+            [100, 200, 300, NAN, NAN, 600, 700, 800],
+            [10, 20, 30, NAN, NAN, 60, 70, 80],
+        )
+        return df, last, idx
+
+    def test_marker_inside_run_voids(self):
+        df, last, idx = self._marker_case()
+        out = self._fill(df, last, {_P: pd.DatetimeIndex([idx[4]])})
+        self._assert_untouched(out, df)
+
+    def test_marker_in_left_bounding_bucket_voids(self):
+        """An integration death shares a bucket with its last healthy reading."""
+        df, last, idx = self._marker_case()
+        out = self._fill(df, last, {_P: pd.DatetimeIndex([idx[2]])})
+        self._assert_untouched(out, df)
+
+    def test_marker_in_right_bounding_bucket_voids(self):
+        df, last, idx = self._marker_case()
+        out = self._fill(df, last, {_P: pd.DatetimeIndex([idx[5]])})
+        self._assert_untouched(out, df)
+
+    def test_marker_on_pair_partner_voids_both(self):
+        df, last, idx = self._marker_case()
+        out = self._fill(df, last, {_S: pd.DatetimeIndex([idx[3]])})
+        self._assert_untouched(out, df)
+
+    def test_marker_outside_bounds_does_not_void(self):
+        df, last, idx = self._marker_case()
+        out = self._fill(df, last, {_P: pd.DatetimeIndex([idx[1], idx[6]])})
+        np.testing.assert_array_equal(out[_P].to_numpy()[3:5], [300, 300])
+        np.testing.assert_array_equal(out[_S].to_numpy()[3:5], [30, 30])
+
+    def test_marker_on_unrelated_sensor_does_not_void(self):
+        df, last, idx = self._marker_case()
+        out = self._fill(df, last, {"sensor.load": pd.DatetimeIndex([idx[3], idx[4]])})
+        np.testing.assert_array_equal(out[_P].to_numpy()[3:5], [300, 300])
+        np.testing.assert_array_equal(out[_S].to_numpy()[3:5], [30, 30])
+
+    def test_marker_voids_only_the_runs_it_touches(self):
+        df, last, idx = _fill_case([100, NAN, 300, 400, NAN, 600], [10, 20, 30, 40, 50, 60])
+        out = self._fill(df, last, {_S: pd.DatetimeIndex([idx[1]])})
+        self.assertTrue(np.isnan(out[_P].iloc[1]), "the marked run stays unfilled")
+        self.assertEqual(out[_P].iloc[4], 400.0, "an unmarked run elsewhere is still filled")
+
+    # -- the horizon ----------------------------------------------------------
+    def test_default_horizon_is_two_and_inside_the_gap_bound(self):
+        """H=2 by default (#1073), and never past the buckets the #1063 gap test
+        already bridges, so the fill cannot make a recorder gap of one sensor
+        look observed."""
+        h = getattr(bi_module, "STALENESS_FILL_MAX_BUCKETS", None)
+        self.assertEqual(h, 2)
+        self.assertLessEqual(h, bi_module.MAX_GAP_STEP_MULTIPLE - 1)
+
+    def test_horizon_zero_means_no_fill(self):
+        df, last, _ = _fill_case([100, 200, NAN, NAN, 500], [10, 20, NAN, 40, 50])
+        with unittest.mock.patch.object(bi_module, "STALENESS_FILL_MAX_BUCKETS", 0, create=True):
+            out = self._fill(df, last)
+        self._assert_untouched(out, df)
+
+    # -- the gap detector keeps firing for every silence longer than H -------
+    def test_gap_detector_boundaries_unchanged_for_long_silences(self):
+        """Silences of both sensors longer than H (3, 4 and 9 buckets) are
+        untouched, so the #1063 gap detector ends and restarts runs there
+        exactly as without the fill, while short silences elsewhere are filled."""
+        hist = _make_history(10000.0, 0.90, n_cycles=6, power_w=1500.0, dt_minutes=30)
+        hist = hist.rename(
+            columns={"sensor_power_battery": _P, "sensor_battery_state_of_charge": _S}
+        )
+        n = len(hist)
+        power_last = hist[_P].to_numpy().copy()
+        soc_last = hist[_S].to_numpy().copy()
+        long_silences = [(12, 3), (40, 4), (75, 9)]
+        for start, length in long_silences:
+            power_last[start : start + length] = NAN
+            soc_last[start : start + length] = NAN
+        for start in (25, 58, 101):  # short silences, one sensor at a time
+            power_last[start : start + 2] = NAN
+            soc_last[start + 6 : start + 7] = NAN
+        self.assertLess(101 + 7, n)
+        df, last, _ = _fill_case(power_last, soc_last, tz="UTC")
+        out = self._fill(df, last)
+        for start, length in long_silences:
+            self.assertTrue(out[_P].iloc[start : start + length].isna().all())
+            self.assertTrue(out[_S].iloc[start : start + length].isna().all())
+
+        bid = BatteryIdentification(self.logger, time_step=_STEP)
+        before = bid._segment(df, _P, _S)
+        after = bid._segment(out, _P, _S)
+        self.assertTrue(after, "the history must still segment")
+        for start, length in long_silences:
+            gap_open, gap_close = df.index[start - 1], df.index[start + length]
+            for seg in after:
+                self.assertFalse(
+                    seg.start < gap_close and seg.end > gap_open,
+                    f"no segment may span the {length}-bucket silence",
+                )
+            # The run ending at the silence and the run starting after it.
+            self.assertEqual(
+                max((s.end for s in after if s.end <= gap_open), default=None),
+                max((s.end for s in before if s.end <= gap_open), default=None),
+            )
+            self.assertEqual(
+                min((s.start for s in after if s.start >= gap_close), default=None),
+                min((s.start for s in before if s.start >= gap_close), default=None),
+            )
+        self.assertFalse(out.equals(df), "the short silences must have been filled")
+
+    def test_offset_silences_compose_with_one_member_observed(self):
+        """Intended: power silent for two buckets, then
+        SoC for the next two. Each bridged bucket keeps one really observed
+        member, and neither held value is older than H buckets."""
+        df, last, _ = _fill_case(
+            [100, 200, NAN, NAN, 500, 600, 700],
+            [10, 20, 30, 40, NAN, NAN, 70],
+        )
+        out = self._fill(df, last)
+        self.assertFalse(out[[_P, _S]].isna().any().any())
+        np.testing.assert_array_equal(out[_P].to_numpy(), [100, 200, 200, 200, 500, 600, 700])
+        np.testing.assert_array_equal(out[_S].to_numpy(), [10, 20, 30, 40, 40, 40, 70])
+        # On the joint rows the estimator's gap test sees, the two silences add
+        # up to a step past the gap bound before the hold and to none after it.
+        bound = bi_module.MAX_GAP_STEP_MULTIPLE * pd.Timedelta(_STEP)
+
+        def joint_step(frame):
+            return frame[[_P, _S]].dropna().index.to_series().diff().max()
+
+        self.assertGreater(joint_step(df), bound)
+        self.assertEqual(joint_step(out), pd.Timedelta(_STEP))
+
+    # -- no-op paths ----------------------------------------------------------
+    def test_missing_aux_is_identity(self):
+        df, last, _ = _fill_case([100, NAN, 300], [10, NAN, 30])
+        counts = _fast_counts(last)
+        for aux in ({}, None, {_P: last[_P]}, {_S: last[_S]}, unittest.mock.MagicMock()):
+            self.assertIs(apply_staleness_fill(df, _P, _S, aux, {}, _STEP, row_counts=counts), df)
+
+    def test_no_time_step_is_identity(self):
+        df, last, _ = _fill_case([100, NAN, 300], [10, NAN, 30])
+        counts = _fast_counts(last)
+        self.assertIs(apply_staleness_fill(df, _P, _S, last, {}, None, row_counts=counts), df)
+
+    def test_misaligned_aux_is_identity(self):
+        df, last, _ = _fill_case([100, NAN, 300], [10, NAN, 30])
+        counts = _fast_counts(last)
+        shifted = {k: v.shift(10, freq="min") for k, v in last.items()}
+        self.assertIs(apply_staleness_fill(df, _P, _S, shifted, {}, _STEP, row_counts=counts), df)
+        markers = {_P: pd.DatetimeIndex([last[_P].index[0] + pd.Timedelta("7min")])}
+        self.assertIs(apply_staleness_fill(df, _P, _S, last, markers, _STEP, row_counts=counts), df)
+        shifted_counts = {k: v.shift(10, freq="min") for k, v in counts.items()}
+        self.assertIs(
+            apply_staleness_fill(df, _P, _S, last, {}, _STEP, row_counts=shifted_counts), df
+        )
+
+    def test_tz_naive_frame_with_utc_aux_is_identity(self):
+        df, last, _ = _fill_case([100, NAN, 300], [10, NAN, 30], tz=None)
+        df.index = df.index.tz_localize(None)
+        counts = _fast_counts(last)
+        self.assertIs(apply_staleness_fill(df, _P, _S, last, {}, _STEP, row_counts=counts), df)
+
+    # -- the pair must report faster than the step ------------
+    def test_sensor_polled_once_per_step_or_slower_is_identity(self):
+        """Regression: A power sensor polled every other step leaves
+        one empty bucket between every two readings. Those buckets are changes
+        nobody sampled, not an unchanged value, so nothing of the pair is held.
+        The same history from a sensor that reports faster than the step is."""
+        n = 24
+        power = [100.0 + 10 * i if i % 2 == 0 else NAN for i in range(n)]
+        soc = [20.0 + i for i in range(n)]
+        df, last, _ = _fill_case(power, soc)
+        polled = _fast_counts(last)
+        polled[_P] = last[_P].notna().astype("int64")  # one reading per observed bucket
+        self.assertIs(self._fill(df, last, counts=polled), df)
+        self.assertEqual(self._fill(df, last)[_P].iloc[1], 100.0)
+
+    def test_polled_soc_alone_also_stops_the_fill(self):
+        df, last, _ = _fill_case(
+            [100.0, 200.0, NAN, 400.0, 500.0, 600.0], [10.0, NAN, 30.0, NAN, 50.0, NAN]
+        )
+        polled = _fast_counts(last)
+        polled[_S] = last[_S].notna().astype("int64")
+        self.assertIs(self._fill(df, last, counts=polled), df)
+
+    def test_reporting_rate_needs_two_readings_in_a_fifth_of_observed_buckets(self):
+        df, last, _ = _fill_case(
+            [100, 200, 300, 400, NAN, 600, 700, 800, 900, 1000, 1100], list(range(11))
+        )
+        counts = _fast_counts(last)
+        power_counts = last[_P].notna().astype("int64")
+        power_counts.iloc[[0, 1]] = 2  # 2 of the 10 observed buckets
+        counts[_P] = power_counts
+        self.assertEqual(self._fill(df, last, counts=counts)[_P].iloc[4], 400.0)
+        power_counts.iloc[1] = 1  # 1 of 10
+        self.assertIs(self._fill(df, last, counts=counts), df)
+
+    def test_sensor_with_no_reading_has_no_rate_and_stops_the_fill(self):
+        """Regression: a state of charge sensor with no real reading in the
+        retrieval has no reporting rate to check (0 of 0 buckets used to pass),
+        so a fast power sensor's silence is not held on the load alone."""
+        df, last, _ = _fill_case([100, 200, NAN, 400, 500, 600], [NAN] * 6, soc_df=[50.0] * 6)
+        self.assertTrue(last[_S].isna().all())
+        self.assertIs(self._fill(df, last), df)
+        # The same power history is held once the state of charge reports.
+        _, last_ok, _ = _fill_case([100, 200, NAN, 400, 500, 600], [50.0] * 6)
+        self.assertEqual(self._fill(df, last_ok)[_P].iloc[2], 200.0)
+
+    def test_missing_row_counts_is_identity(self):
+        """Without the readings per bucket the reporting rate cannot be checked."""
+        df, last, _ = _fill_case([100, 200, NAN, 400], [10, 20, 30, 40])
+        fast = _fast_counts(last)
+        for counts in (None, {}, {_P: fast[_P]}, {_S: fast[_S]}, unittest.mock.MagicMock()):
+            self.assertIs(apply_staleness_fill(df, _P, _S, last, {}, _STEP, row_counts=counts), df)
+
+    # -- a run needs another sensor's reading in every bucket --
+    def test_recorder_outage_is_not_held(self):
+        """Regression: every sensor, the load included, is quiet
+        for two buckets: the recorder was down, and the battery may well have
+        changed meanwhile (it can go full inside the outage). Left as it was."""
+        load = [500.0] * 8
+        load[3] = load[4] = NAN
+        df, last, _ = _fill_case(
+            [100, 200, 300, NAN, NAN, 600, 700, 800],
+            [10, 20, 30, NAN, NAN, 60, 70, 80],
+            load_last=load,
+        )
+        self._assert_untouched(self._fill(df, last), df)
+
+    def test_every_bucket_of_a_run_needs_a_witness(self):
+        load = [500.0] * 8
+        load[4] = NAN
+        df, last, _ = _fill_case(
+            [100, 200, 300, NAN, NAN, 600, 700, 800],
+            [10, 20, 30, NAN, NAN, 60, 70, 80],
+            load_last=load,
+        )
+        self._assert_untouched(self._fill(df, last), df)
+
+    def test_partner_reading_witnesses_a_run(self):
+        """Only the power sensor is quiet. The state of charge readings show the
+        recorder was running, so the power run is held with no load reading."""
+        load = [500.0] * 6
+        load[2] = load[3] = NAN
+        df, last, _ = _fill_case(
+            [100, 200, NAN, NAN, 500, 600], [10, 20, 30, 40, 50, 60], load_last=load
+        )
+        np.testing.assert_array_equal(self._fill(df, last)[_P].to_numpy()[2:4], [200, 200])
+
+    def test_witness_off_the_grid_counts_for_nothing(self):
+        df, last, _ = _fill_case(
+            [100, 200, 300, NAN, NAN, 600, 700, 800], [10, 20, 30, NAN, NAN, 60, 70, 80]
+        )
+        last[_L] = last[_L].shift(7, freq="min")
+        self._assert_untouched(self._fill(df, last), df)
+
+    # -- cost follows the history, not time_step --------------
+    def test_time_step_finer_than_the_frame_is_identity(self):
+        """The grid is the frame's span over time_step. A step far finer than the
+        frame's own spacing must not size it: 1 ns would ask for about 10**13
+        buckets on this four-row frame."""
+        df, last, _ = _fill_case([100, 200, NAN, 400], [10, 20, 30, 40])
+        counts = _fast_counts(last)
+        real_full = np.full
+
+        def bounded_full(shape, *args, **kwargs):
+            # Fail on the size asked for, before anything is allocated.
+            self.assertLessEqual(int(np.prod(shape)), 1000, f"grid of {shape} buckets")
+            return real_full(shape, *args, **kwargs)
+
+        for step in (pd.Timedelta("1ns"), pd.Timedelta("1ms"), pd.Timedelta("1s"), 1):
+            with unittest.mock.patch.object(bi_module.np, "full", side_effect=bounded_full):
+                self.assertIs(
+                    apply_staleness_fill(df, _P, _S, last, {}, step, row_counts=counts), df
+                )
+
+    def test_degenerate_inputs_do_not_raise(self):
+        df, last, _ = _fill_case([100, NAN, 300], [10, NAN, 30])
+
+        def fill(frame, aux):
+            return apply_staleness_fill(frame, _P, _S, aux, {}, _STEP, row_counts=_fast_counts(aux))
+
+        empty = df.iloc[0:0]
+        self.assertIs(fill(empty, last), empty)
+        one = df.iloc[0:1]
+        pd.testing.assert_frame_equal(fill(one, last), one)
+        all_nan = {k: v * np.nan for k, v in last.items()}
+        pd.testing.assert_frame_equal(fill(df, all_nan), df)
+        empty_aux = {k: v.iloc[0:0] for k, v in last.items()}
+        pd.testing.assert_frame_equal(fill(df, empty_aux), df)
+
+
+# --- end to end through the real REST retrieval -----------------------------
+_E2E_CAP_WH, _E2E_RTE = 10000.0, 0.9025
+_E2E_LOAD = "sensor.power_load_no_var_loads"
+_E2E_URL = "http://test.local/"
+
+
+def _pack_truth(n_days: int, seed: int = 42):
+    """Deterministic 1-min truth (index, power W, SoC %) for a 10 kWh pack with RTE
+    0.9025: overnight base-load discharge plateaus, a solar charge (ramp,
+    plateau, taper) and evening discharge plateaus each day."""
+    rng = np.random.default_rng(seed)
+    minutes = n_days * 24 * 60
+    idx = pd.date_range("2026-07-01", periods=minutes, freq="1min", tz="UTC")
+    p = np.zeros(minutes)
+    for d in range(n_days):
+        day0 = d * 24 * 60
+
+        def span(h0, h1, day0=day0):
+            return slice(day0 + int(h0 * 60), day0 + int(h1 * 60))
+
+        t = 0.0
+        while t < 6.0:
+            dur = rng.uniform(2.0, 4.0)
+            p[span(t, min(t + dur, 6.0))] = -rng.uniform(300, 800)
+            t += dur
+        p[span(9.0, 10.5)] = np.linspace(200, 2800, num=90) * rng.uniform(0.8, 1.2)
+        p[span(10.5, 13.0)] = rng.uniform(2200, 3800)
+        p[span(13.0, 15.0)] = np.linspace(1.0, 0.15, num=120) ** 1.5 * rng.uniform(2200, 3800)
+        t = 17.0
+        while t < 23.0:
+            dur = rng.uniform(1.0, 2.0)
+            p[span(t, min(t + dur, 23.0))] = -rng.uniform(1000, 3000)
+            t += dur
+    eta = np.sqrt(_E2E_RTE)
+    soc = np.zeros(minutes)
+    s = 50.0
+    for i in range(minutes):
+        step = eta * p[i] if p[i] > 0 else p[i] / eta
+        s_new = s + step / 60.0 / _E2E_CAP_WH * 100.0
+        if s_new > 95.0 or s_new < 12.0:
+            p[i] = 0.0  # full or empty: the battery idles
+            s_new = s
+        soc[i] = s = s_new
+    return idx, p, soc
+
+
+def _change_only_pack(n_days: int, seed: int = 42, quant_w: float = 100.0, quant_soc: float = 1.0):
+    """The :func:`_pack_truth` pack recorded the way a clean change-only Home
+    Assistant sensor records it: a row is written only when the quantized value
+    changes, so plateaus leave empty buckets between rows."""
+    idx, p, soc = _pack_truth(n_days, seed)
+
+    def change_only(values, quant):
+        q = np.round(values / quant) * quant
+        changed = np.r_[True, q[1:] != q[:-1]]
+        return pd.Series(q[changed], index=idx[changed])
+
+    return idx, change_only(p, quant_w), change_only(soc, quant_soc)
+
+
+def _ha_history_rows(series: pd.Series, day: pd.Timestamp, entity_id: str) -> list:
+    """What Home Assistant's /history/period/<day> returns for one entity: the
+    state carried into the period, stamped at the day start, then every
+    recorded change of that day."""
+    end = day + pd.Timedelta(days=1)
+    before = series[series.index < day]
+    inside = series[(series.index >= day) & (series.index < end)]
+    rows = []
+    if len(before):
+        rows.append((day, before.iloc[-1]))
+    for ts, value in inside.items():
+        if ts == day and rows:
+            rows[0] = (ts, value)
+        else:
+            rows.append((ts, value))
+    return [
+        {
+            "entity_id": entity_id,
+            "state": str(value),
+            "attributes": {},
+            "last_changed": ts.isoformat(),
+            "last_updated": ts.isoformat(),
+        }
+        for ts, value in rows
+    ]
+
+
+@unittest.skipUnless(HAVE_FEATURE and HAVE_CL, "battery_identification not present")
+class TestStalenessFillEndToEnd(unittest.IsolatedAsyncioTestCase):
+    """The real battery_id retrieval (``_retrieve_from_hass`` ->
+    REST ``get_data`` -> ``prepare_data``) fed with HA-shaped history, then the
+    fill, then the real estimator. The counterfactual (the same retrieved frame
+    without the fill) is fitted in the same test, so it cannot false-green:
+    on a source without the fill both fits are the same and the test fails."""
+
+    @staticmethod
+    async def _retrieve(series, days, logger):
+        """The real battery_id retrieval over HA-shaped history of ``series``."""
+        from tests.aioresponses_compat import aioresponses
+
+        retrieve_hass_conf = {
+            "optimization_time_step": _STEP,
+            "sensor_power_load_no_var_loads": _E2E_LOAD,
+            "sensor_power_battery": _P,
+            "sensor_battery_state_of_charge": _S,
+            "load_negative": False,
+            "set_zero_min": True,
+            "sensor_replace_zero": [],
+            "sensor_linear_interp": [],
+        }
+        retrieve_hass_conf["historic_days_to_retrieve"] = len(days)
+        rh = command_line.RetrieveHass(_E2E_URL, "token", _STEP, "UTC", None, {}, logger)
+        with (
+            aioresponses() as mocked,
+            unittest.mock.patch.object(command_line.utils, "get_days_list", return_value=days),
+        ):
+            for day in days:
+                for entity_id, rows in series.items():
+                    url = (
+                        f"{_E2E_URL}api/history/period/{day.strftime('%Y-%m-%dT%H:%M:%SZ')}"
+                        f"?filter_entity_id={entity_id}&no_attributes"
+                    )
+                    mocked.get(url, payload=[_ha_history_rows(rows, day, entity_id)], status=200)
+            success, df, _ = await command_line.retrieve_home_assistant_data(
+                "battery_id", False, retrieve_hass_conf, {}, rh, {}, "", logger
+            )
+        assert success
+        return rh, df
+
+    @staticmethod
+    def _fill(rh, df, logger):
+        return apply_staleness_fill(
+            df,
+            _P,
+            _S,
+            getattr(rh, "bucket_last_state", {}),
+            getattr(rh, "marker_buckets", {}),
+            _STEP,
+            logger,
+            row_counts=getattr(rh, "bucket_row_count", {}),
+        )
+
+    @staticmethod
+    def _dense_load(idx):
+        """A house load meter: a new reading every five minutes."""
+        stamps = idx[::5]
+        return pd.Series(500.0 + np.arange(len(stamps)) % 37, index=stamps)
+
+    async def test_fill_shrinks_change_only_bias_through_real_rest_retrieval(self):
+        logger = logging.getLogger("test_staleness_fill_e2e")
+        n_days = 26
+        idx, power_rows, soc_rows = _change_only_pack(n_days)
+        load_rows = pd.Series(500.0, index=idx[::60])
+        days = pd.date_range(idx[0], periods=n_days, freq="D")
+        series = {_P: power_rows, _S: soc_rows, _E2E_LOAD: load_rows}
+        rh, df = await self._retrieve(series, days, logger)
+
+        filled = apply_staleness_fill(
+            df,
+            _P,
+            _S,
+            getattr(rh, "bucket_last_state", {}),
+            getattr(rh, "marker_buckets", {}),
+            _STEP,
+            logger,
+            row_counts=getattr(rh, "bucket_row_count", {}),
+        )
+
+        def errors(frame):
+            res = BatteryIdentification(logger, time_step=_STEP).identify(
+                frame, _P, _S, _E2E_CAP_WH
+            )
+            self.assertIsNotNone(res.capacity_wh, res.messages)
+            self.assertIsNotNone(res.round_trip_efficiency, res.messages)
+            cap_err = 100.0 * (res.capacity_wh - _E2E_CAP_WH) / _E2E_CAP_WH
+            return cap_err, res.round_trip_efficiency - _E2E_RTE
+
+        cap_raw, rte_raw = errors(df)
+        cap_fill, rte_fill = errors(filled)
+        # The change-only bias is there without the fill (it is what #1073 is
+        # about), and the fill takes most of it out.
+        self.assertGreater(abs(rte_raw), 0.04, "fixture must show the change-only RTE bias")
+        self.assertLess(abs(rte_fill), 0.5 * abs(rte_raw), (rte_raw, rte_fill))
+        self.assertLess(abs(cap_fill), abs(cap_raw) - 0.5, (cap_raw, cap_fill))
+        self.assertLess(abs(cap_fill), 1.0)
+        self.assertLess(abs(rte_fill), 0.02)
+
+    async def test_polled_pair_is_left_as_retrieved(self):
+        """Regression: the same pack read by an integration that
+        polls once an hour, with the default 30 minute step: one empty bucket
+        between every two readings while the battery works. Holding those would
+        lag the pack by up to an hour (+15..+18% capacity in probes),
+        so the frame reaches the fit exactly as retrieved."""
+        logger = logging.getLogger("test_staleness_fill_e2e_polled")
+        n_days = 8
+        idx, p, soc = _pack_truth(n_days)
+        polled = idx[59::60] + pd.Timedelta(seconds=7)
+
+        def readings(values, quant):
+            q = pd.Series(np.round(values[59::60] / quant) * quant, index=polled)
+            return q[q.diff().ne(0)]  # HA writes a row only on a change
+
+        series = {_P: readings(p, 100.0), _S: readings(soc, 1.0), _E2E_LOAD: self._dense_load(idx)}
+        days = pd.date_range(idx[0], periods=n_days, freq="D")
+        rh, df = await self._retrieve(series, days, logger)
+        pd.testing.assert_frame_equal(self._fill(rh, df, logger), df)
+        counts = getattr(rh, "bucket_row_count", {})
+        self.assertEqual(int(counts[_P].max()), 1, "one reading per bucket at most")
+
+    async def test_recorder_outage_is_left_as_retrieved(self):
+        """Regression: every day the recorder is down from 12:10 to
+        13:10, when the pack is near full: no row of any sensor, the load
+        included, then each sensor reports its state again. The quiet bucket is
+        left as retrieved, while short silences elsewhere are still held."""
+        logger = logging.getLogger("test_staleness_fill_e2e_outage")
+        n_days = 8
+        idx, power_rows, soc_rows = _change_only_pack(n_days)
+        series = {_P: power_rows, _S: soc_rows, _E2E_LOAD: self._dense_load(idx)}
+        quiet = []
+        for day in range(n_days):
+            down = idx[0] + pd.Timedelta(days=day, hours=12, minutes=10)
+            up = down + pd.Timedelta(hours=1)
+            for key, rows in series.items():
+                revived = rows.asof(up)
+                rows = rows[(rows.index < down) | (rows.index >= up)]
+                if not np.isnan(revived):
+                    rows.loc[up] = revived
+                series[key] = rows.sort_index()
+            quiet.append(down + pd.Timedelta(minutes=20))  # the 12:30 bucket
+        days = pd.date_range(idx[0], periods=n_days, freq="D")
+        rh, df = await self._retrieve(series, days, logger)
+        filled = self._fill(rh, df, logger)
+        quiet = pd.DatetimeIndex(quiet).tz_convert(df.index.tz)
+        self.assertTrue(df.loc[quiet, [_P, _S]].isna().all().all(), "fixture: nothing recorded")
+        pd.testing.assert_frame_equal(filled.loc[quiet], df.loc[quiet])
+        self.assertFalse(filled.equals(df), "short silences elsewhere must still be held")
+
+
+class _FakeRHWithAux(_FakeRH):
+    """A retrieval that recorded the staleness aux series (REST, battery_id)."""
+
+    def __init__(self, bucket_last_state, marker_buckets=None):
+        super().__init__()
+        self.bucket_last_state = bucket_last_state
+        self.bucket_row_count = _fast_counts(bucket_last_state)
+        self.marker_buckets = marker_buckets or {}
+
+
+@unittest.skipUnless(
+    HAVE_FEATURE and HAVE_CL, "battery_identification/command_line not present (base commit)"
+)
+class TestStalenessFillWiring(unittest.IsolatedAsyncioTestCase):
+    """Both identify call sites (N=1 and N>1) must hand the estimator the filled
+    frame; a retrieval without aux (file mode, websocket, the existing fakes)
+    must reach it unchanged. The frame identify receives still has
+    the silence."""
+
+    def setUp(self):
+        import tempfile
+
+        self.logger = logging.getLogger("test_staleness_fill_wiring")
+        self.emhass_conf = {"data_path": pathlib.Path(tempfile.mkdtemp())}
+        self.step = pd.Timedelta("5min")
+        self.seen = {}
+        self.plant_conf = {
+            "battery_nominal_energy_capacity": 10000,
+            "battery_charge_efficiency": 0.95,
+            "battery_discharge_efficiency": 0.95,
+        }
+
+    @staticmethod
+    def _with_hole(df, col, start, length=2):
+        """Punch a short silence into ``col`` and return the frame plus its aux,
+        whose last state before the silence differs from the frame's bucket
+        mean so a hold at the last state is distinguishable from anything else."""
+        holed = df.copy()
+        holed.iloc[start : start + length, holed.columns.get_loc(col)] = np.nan
+        last = holed[col].copy()
+        last.iloc[start - 1] = holed[col].iloc[start - 1] + 7.0
+        return holed, last
+
+    async def _run(self, df, rh, retrieve_hass_conf, plant_conf):
+        orig_retrieve = command_line.retrieve_home_assistant_data
+        orig_bid = command_line.BatteryIdentification
+        seen = self.seen
+
+        async def _fake_retrieve(*args, **kwargs):
+            return True, df, None
+
+        class _Capture(orig_bid):
+            def identify(self, frame, power_col, soc_col, cap):
+                seen[power_col] = frame.copy()
+                return super().identify(frame, power_col, soc_col, cap)
+
+        command_line.retrieve_home_assistant_data = _fake_retrieve
+        command_line.BatteryIdentification = _Capture
+        try:
+            await command_line.identify_battery(
+                self.logger,
+                {"battery_identification_trust_tier": "observe"},
+                plant_conf,
+                retrieve_hass_conf,
+                rh,
+                self.emhass_conf,
+                False,
+                "test_df_final.pkl",
+            )
+        finally:
+            command_line.retrieve_home_assistant_data = orig_retrieve
+            command_line.BatteryIdentification = orig_bid
+
+    async def test_n1_identify_receives_filled_frame(self):
+        base = _make_history(10000.0, 0.90, n_cycles=6).rename(
+            columns={"sensor_power_battery": _P, "sensor_battery_state_of_charge": _S}
+        )
+        df, p_last = self._with_hole(base, _P, 30)
+        rh = _FakeRHWithAux({_P: p_last, _S: df[_S]})
+        conf = {
+            "sensor_power_battery": _P,
+            "sensor_battery_state_of_charge": _S,
+            "optimization_time_step": self.step,
+        }
+        await self._run(df, rh, conf, self.plant_conf)
+        frame = self.seen[_P]
+        np.testing.assert_array_equal(frame[_P].iloc[30:32].to_numpy(), [p_last.iloc[29]] * 2)
+        self.assertTrue(df[_P].iloc[30:32].isna().all(), "the retrieved frame must not be mutated")
+
+    async def test_n1_without_aux_reaches_identify_unchanged(self):
+        base = _make_history(10000.0, 0.90, n_cycles=6).rename(
+            columns={"sensor_power_battery": _P, "sensor_battery_state_of_charge": _S}
+        )
+        df, _ = self._with_hole(base, _P, 30)
+        conf = {
+            "sensor_power_battery": _P,
+            "sensor_battery_state_of_charge": _S,
+            "optimization_time_step": self.step,
+        }
+        await self._run(df, _FakeRH(), conf, self.plant_conf)
+        pd.testing.assert_frame_equal(self.seen[_P], df)
+
+    async def test_n2_each_identify_receives_its_own_filled_columns(self):
+        df = _make_multi_battery_df(
+            [("p0", "soc0", 10000.0, 0.90), ("p1", "soc1", 10000.0, 0.90)], n_cycles=6
+        )
+        df, p0_last = self._with_hole(df, "p0", 30)
+        df, soc1_last = self._with_hole(df, "soc1", 50)
+        rh = _FakeRHWithAux({"p0": p0_last, "soc0": df["soc0"], "p1": df["p1"], "soc1": soc1_last})
+        conf = {
+            "sensor_power_battery": ["p0", "p1"],
+            "sensor_battery_state_of_charge": ["soc0", "soc1"],
+            "optimization_time_step": self.step,
+        }
+        plant_conf = {
+            "number_of_batteries": 2,
+            "battery_nominal_energy_capacity": [10000, 10000],
+            "battery_charge_efficiency": [0.95, 0.95],
+            "battery_discharge_efficiency": [0.95, 0.95],
+        }
+        await self._run(df, rh, conf, plant_conf)
+        self.assertEqual(set(self.seen), {"p0", "p1"})
+        np.testing.assert_array_equal(
+            self.seen["p0"]["p0"].iloc[30:32].to_numpy(), [p0_last.iloc[29]] * 2
+        )
+        np.testing.assert_array_equal(
+            self.seen["p1"]["soc1"].iloc[50:52].to_numpy(), [soc1_last.iloc[49]] * 2
+        )
+        self.assertTrue(df["p0"].iloc[30:32].isna().all(), "the shared frame must not be mutated")
+        self.assertTrue(df["soc1"].iloc[50:52].isna().all(), "the shared frame must not be mutated")
 
 
 if __name__ == "__main__":

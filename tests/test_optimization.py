@@ -48,6 +48,57 @@ logger, ch = get_logger(__name__, emhass_conf, save_to_file=False)
 VALID_OPTIMAL_STATUSES = ["Optimal", "Optimal (Relaxed)"]
 
 
+def _reported_reach(message):
+    """The SoC value a soc_target reach warning reports as reachable."""
+    return float(message.split("reachable SoC is ~")[1].split()[0])
+
+
+def _group_constraints_before_1366(self, constraints, relaxed=False):
+    """Optimization._add_deferrable_group_constraints as it was before #1366.
+
+    Kept verbatim (docstring and comments aside) so the no-op test can check that a
+    group valid before #1366 still builds exactly the same problem. Includes the
+    #1105 ON-level term for a semi-continuous member with a remainder step.
+    """
+    groups = self.optim_conf.get("deferrable_load_groups", [])
+    if not groups:
+        return
+    p_deferrable = self.vars["p_deferrable"]
+    for gi, group in enumerate(groups):
+        indices = [int(name.replace("deferrable", "")) for name in group["names"]]
+        max_power = group.get("max_power")
+        mutual_exclusion = group.get("mutual_exclusion", False)
+        if max_power is not None:
+            group_power_terms = []
+            for i in indices:
+                if i in self._semi_cont_remainder and i in self._semi_cont_on_level:
+                    group_power_terms.append(
+                        cp.multiply(self._semi_cont_on_level[i], self.vars["p_def_bin2"][i])
+                    )
+                else:
+                    group_power_terms.append(p_deferrable[i])
+            constraints.append(sum(group_power_terms) <= max_power)
+        if mutual_exclusion:
+            semi_cont = self.optim_conf["treat_deferrable_load_as_semi_cont"]
+            activity_bins = []
+            for i in indices:
+                if semi_cont[i] and not relaxed:
+                    activity_bins.append(self.vars["p_def_bin2"][i])
+                else:
+                    bin_var = cp.Variable(
+                        self.num_timesteps,
+                        boolean=True,
+                        name=f"group{gi}_active_{i}",
+                    )
+                    self.vars["group_activity"][(gi, i)] = bin_var
+                    nominal = self.optim_conf["nominal_power_of_deferrable_loads"][i]
+                    if isinstance(nominal, list):
+                        nominal = max(nominal)
+                    constraints.append(self.vars["p_deferrable"][i] <= nominal * bin_var)
+                    activity_bins.append(bin_var)
+            constraints.append(cp.sum(cp.vstack(activity_bins), axis=0) <= 1)
+
+
 class TestOptimization(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         # The fixtures below are 48 half-hour steps; the real-clock grid is 46 or 50 on
@@ -843,6 +894,146 @@ class TestOptimization(unittest.IsolatedAsyncioTestCase):
             any("outside" in line for line in logs.output),
             msg=f"expected an out-of-range clamp warning, got: {logs.output}",
         )
+
+    def _run_soc_target_reach_case(
+        self, target, timestep, plant=None, availability=None, soc_init=0.3
+    ):
+        """Solve one intermediate soc_target case on a 10 kWh battery that
+        charges at 3000 W with 0.95 charge efficiency (30 min steps), and return
+        the solver status and the "may be unreachable" warnings it logged.
+
+        Per full step the model can store 3000 * 0.95 * 0.5 = 1425 Wh.
+        """
+        self.df_input_data_dayahead = self.prepare_forecast_data()
+        self.df_input_data_dayahead["unit_load_cost"] = 0.2
+        self.df_input_data_dayahead["unit_prod_price"] = 0.2
+        self.optim_conf.update(
+            {
+                "set_use_battery": True,
+                "number_of_deferrable_loads": 0,
+                "set_battery_dynamic": False,
+                "set_nodischarge_to_grid": False,
+            }
+        )
+        self.plant_conf.update(
+            {
+                "battery_nominal_energy_capacity": 10000,
+                "battery_discharge_power_max": 3000,
+                "battery_charge_power_max": 3000,
+                "battery_minimum_state_of_charge": 0.0,
+                "battery_maximum_state_of_charge": 1.0,
+                "battery_discharge_efficiency": 0.95,
+                "battery_charge_efficiency": 0.95,
+            }
+        )
+        self.plant_conf.update(plant or {})
+        kwargs = {}
+        if availability is not None:
+            kwargs["battery_availability"] = availability
+        self.opt = self.create_optimization()
+        with mock.patch.object(
+            self.opt.logger, "warning", wraps=self.opt.logger.warning
+        ) as warning:
+            self.opt.perform_naive_mpc_optim(
+                self.df_input_data_dayahead,
+                self.p_pv_forecast,
+                self.p_load_forecast,
+                10,
+                soc_init=soc_init,
+                soc_final=soc_init,
+                soc_target=target,
+                soc_target_timestep=timestep,
+                **kwargs,
+            )
+        messages = [str(call.args[0]) for call in warning.call_args_list if call.args]
+        return self.opt.optim_status, [m for m in messages if "may be unreachable" in m]
+
+    def test_intermediate_soc_target_reach_counts_charge_efficiency(self):
+        """The reach warning must count the charge efficiency: charging is
+        capped at battery_charge_power_max on the grid side, so a step stores
+        at most charge_power_max * efficiency * time_step. Targets between that
+        real reach and the efficiency-blind estimate are infeasible and must
+        be warned about.
+        """
+        # (target, timestep, real reach): 0.3 + 0.1425 per step
+        for target, timestep, reach in ((0.447, 0, 0.4425), (0.875, 3, 0.87)):
+            with self.subTest(target=target, timestep=timestep):
+                status, warnings_logged = self._run_soc_target_reach_case(target, timestep)
+                self.assertNotIn(status, VALID_OPTIMAL_STATUSES)
+                self.assertTrue(
+                    warnings_logged,
+                    msg=f"soc_target={target} is above the real reach {reach} but no "
+                    "reach warning was logged",
+                )
+                reported = _reported_reach(warnings_logged[0])
+                self.assertAlmostEqual(reported, reach, delta=1e-3)
+                self.assertIn("battery_charge_efficiency", warnings_logged[0])
+
+    def test_intermediate_soc_target_reach_no_false_warning(self):
+        """Reachable targets stay quiet. With availability below the charge
+        efficiency the availability ceiling is what binds (0.5 * 3000 * 0.5 =
+        750 Wh per step), so the per-step factor is min(availability,
+        efficiency), not their product.
+        """
+        # (target, availability, has slack to the real reach)
+        cases = (
+            (0.44, None, True),
+            # Exactly the real reach: only the warning is checked, the solve
+            # status would lean on solver tolerance.
+            (0.4425, None, False),
+            (0.374, [0.5] * 10, True),  # availability * efficiency would say 0.37125
+            (0.442, [0.97] * 10, True),
+        )
+        for target, availability, has_slack in cases:
+            with self.subTest(target=target, availability=availability):
+                status, warnings_logged = self._run_soc_target_reach_case(
+                    target, 0, availability=availability
+                )
+                if has_slack:
+                    self.assertIn(status, VALID_OPTIMAL_STATUSES)
+                self.assertEqual(warnings_logged, [])
+
+    def test_intermediate_soc_target_reach_follows_charge_derating(self):
+        """With battery_charge_power_derating the reach follows the derated
+        rate, including the faster path that starts step 1 just below a
+        threshold. With [[0.4, 0.2]] the best by step 1 is 0.4 + 0.1425 =
+        0.5425, from 0.3 (charging flat out only gets to 0.4725) and from 0.41
+        (discharge below 0.4 at step 0 first). Without derating the estimate
+        would be 0.60 and 0.71. Step 0 itself starts at soc_init, so from 0.41
+        it charges at the derated rate.
+        """
+        derating = {"battery_charge_power_derating": [[0.4, 0.2]]}
+        for soc_init, target in ((0.3, 0.56), (0.41, 0.55)):
+            with self.subTest(soc_init=soc_init, target=target):
+                status, warnings_logged = self._run_soc_target_reach_case(
+                    target, 1, plant=derating, soc_init=soc_init
+                )
+                self.assertNotIn(status, VALID_OPTIMAL_STATUSES)
+                self.assertTrue(
+                    warnings_logged, msg=f"soc_target={target} is above the derated reach"
+                )
+                reported = _reported_reach(warnings_logged[0])
+                self.assertAlmostEqual(reported, 0.5425, delta=1e-3)
+                self.assertIn("battery_charge_power_derating", warnings_logged[0])
+        # Reachable only by starting step 1 just below the threshold.
+        for soc_init in (0.3, 0.41):
+            with self.subTest(soc_init=soc_init, target=0.54):
+                status, warnings_logged = self._run_soc_target_reach_case(
+                    0.54, 1, plant=derating, soc_init=soc_init
+                )
+                self.assertIn(status, VALID_OPTIMAL_STATUSES)
+                self.assertEqual(warnings_logged, [])
+        # A threshold at soc_min gives no faster path: the SoC cannot go below
+        # it, so from 0.41 the derated rate applies throughout and three steps
+        # reach 0.41 + 3 * 0.03 = 0.50.
+        floor_plant = dict(derating, battery_minimum_state_of_charge=0.4)
+        status, warnings_logged = self._run_soc_target_reach_case(
+            0.536, 2, plant=floor_plant, soc_init=0.41
+        )
+        self.assertNotIn(status, VALID_OPTIMAL_STATUSES)
+        self.assertTrue(warnings_logged, msg="soc_target=0.536 is above the derated reach 0.50")
+        reported = _reported_reach(warnings_logged[0])
+        self.assertAlmostEqual(reported, 0.50, delta=1e-3)
 
     def test_battery_soc_final_reward_factor(self):
         """Test that defining a battery_soc_final_reward_factor causes
@@ -5452,6 +5643,246 @@ class TestOptimization(unittest.IsolatedAsyncioTestCase):
         total_heating_energy = opt_res["P_deferrable0"].sum()
         self.assertGreaterEqual(total_heating_energy, 0, "Heat pump energy must be non-negative")
 
+    def _run_thermal_battery_cap(self, max_thermal_power, outdoor_temps=None):
+        """One standalone thermal_battery that cannot coast on stored heat, with a
+        single cheap window in which an uncapped heat pump banks at nominal power.
+
+        50 m3 of concrete is 29.33 kWh/K, so the 1 K between start and minimum holds
+        29.33 kWh while the day needs 36 kWh (0.75 kWh/step, `specific_heating_demand`
+        60 kWh/m2/yr over 100 m2): the source has to run. `max_thermal_power`
+        (W thermal, or None) caps cop * electrical.
+        """
+        thermal_config = {
+            "start_temperature": 19.0,
+            "supply_temperature": 35.0,
+            "volume": 50.0,
+            "specific_heating_demand": 60.0,
+            "area": 100.0,
+            "min_temperatures": [18.0] * 48,
+            "max_temperatures": [65.0] * 48,
+        }
+        if max_thermal_power is not None:
+            thermal_config["max_thermal_power"] = max_thermal_power
+        self.df_input_data_dayahead = self.prepare_forecast_data()
+        self.df_input_data_dayahead["outdoor_temperature_forecast"] = (
+            np.zeros(48) if outdoor_temps is None else outdoor_temps
+        )
+        self.optim_conf["def_load_config"] = [{"thermal_battery": thermal_config}]
+        opt = self.create_optimization()
+        # One cheap window: at 0.01 against a 0.30 baseline the uncapped unit
+        # concentrates its banking there, well above any sane thermal cap.
+        prices = np.full(48, 0.30)
+        prices[8:11] = 0.01
+        res = opt.perform_optimization(
+            self.df_input_data_dayahead,
+            self.p_pv_forecast.values.ravel(),
+            self.p_load_forecast.values.ravel(),
+            prices,
+            self.df_input_data_dayahead[opt.var_prod_price].values,
+        )
+        return opt, res, thermal_config
+
+    def _delivered_heat_kwh(self, res, thermal_config, outdoor_temps):
+        """cop * electrical * dt per step, in kWh of delivered heat."""
+        cops = np.asarray(
+            utils.resolve_thermal_battery_cop(thermal_config, outdoor_temps, length=48)
+        )
+        timestep_h = self.retrieve_hass_conf["optimization_time_step"].seconds / 3600
+        return res["P_deferrable0"].reset_index(drop=True).to_numpy() * cops / 1000 * timestep_h
+
+    def test_thermal_battery_max_thermal_power_caps_delivered_heat(self):
+        """`max_thermal_power` bounds cop * p on a standalone thermal_battery (#1324).
+
+        Before the fix the field was read only by the shared-tank builder, so a
+        thermal_battery load was free to deliver cop * nominal_power - here 3000 W of
+        electricity times a COP near 3.5, i.e. over 10 kW of heat from a source rated
+        at 1 kW.
+        """
+        cap = 1000.0  # W of delivered heat
+        timestep_h = self.retrieve_hass_conf["optimization_time_step"].seconds / 3600
+        cap_kwh = cap / 1000 * timestep_h
+        outdoor_temps = np.zeros(48)
+
+        opt0, res0, cfg0 = self._run_thermal_battery_cap(max_thermal_power=None)
+        self.assertEqual(opt0.optim_status, "Optimal")
+        delivered0 = self._delivered_heat_kwh(res0, cfg0, outdoor_temps)
+        self.assertGreater(
+            delivered0.max(),
+            cap_kwh,
+            "the uncapped run must exceed the cap somewhere, else the test is vacuous",
+        )
+
+        opt1, res1, cfg1 = self._run_thermal_battery_cap(max_thermal_power=cap)
+        self.assertEqual(opt1.optim_status, "Optimal")
+        delivered1 = self._delivered_heat_kwh(res1, cfg1, outdoor_temps)
+        self.assertTrue(
+            np.all(delivered1 <= cap_kwh + 1e-6),
+            f"delivered heat {delivered1.max():.4f} kWh/step exceeds the "
+            f"{cap_kwh:.4f} kWh/step ceiling",
+        )
+        # A cap that never binds would let this test pass for the wrong reason: the
+        # cheap window is where the unit wants to bank, so it has to sit at the cap.
+        self.assertGreater(delivered1.max(), 0.9 * cap_kwh)
+
+    def test_thermal_battery_cap_on_level_follows_cop_on_cache_hit(self):
+        """A cache hit re-values the COP; the ON level has to follow it.
+
+        The semi-continuous ON level is built as min(nominal, cap/COP) and rides in
+        a cp.Parameter, so a second solve on the cached problem may not keep the
+        level derived from the first COP: a higher COP shrinks cap/COP, and the
+        stale level would leave the source unable to turn on where the cap binds.
+        """
+        cap = 1000.0
+        warm = np.full(48, 10.0)  # higher COP -> lower ON level
+        cold = np.zeros(48)  # lower COP -> higher ON level
+        nominal = self.optim_conf["nominal_power_of_deferrable_loads"][0]
+
+        opt, _, thermal_config = self._run_thermal_battery_cap(cap, outdoor_temps=warm)
+        self.assertEqual(opt.optim_status, "Optimal")
+        cached_problem = opt.prob
+        cop_warm = utils.resolve_thermal_battery_cop(thermal_config, warm, length=48)
+        np.testing.assert_allclose(
+            opt._semi_cont_on_level[0].value, np.minimum(nominal, cap / cop_warm)
+        )
+
+        df = self.df_input_data_dayahead.copy()
+        df["outdoor_temperature_forecast"] = cold
+        prices = np.full(48, 0.30)
+        prices[8:11] = 0.01
+        opt.perform_optimization(
+            df,
+            self.p_pv_forecast.values.ravel(),
+            self.p_load_forecast.values.ravel(),
+            prices,
+            df[opt.var_prod_price].values,
+        )
+        self.assertEqual(opt.optim_status, "Optimal")
+        # The second solve has to reuse the cached problem: a rebuild would create a
+        # fresh ON-level Parameter and the refresh path would go untested.
+        self.assertIs(opt.prob, cached_problem, "the cached problem must not be replaced")
+        cop_cold = utils.resolve_thermal_battery_cop(thermal_config, cold, length=48)
+        np.testing.assert_allclose(
+            opt._semi_cont_on_level[0].value, np.minimum(nominal, cap / cop_cold)
+        )
+
+    def test_thermal_battery_cap_warns_when_a_cop_refresh_drops_below_min_power(self):
+        """A cache hit that lowers cap/COP under min_power forces the source off at
+        those steps, so the refresh path has to warn like the build path does."""
+        cap = 6000.0
+        min_power = 1500.0
+        cold = np.zeros(48)  # COP 3.52 -> cap/COP 1704 W, above min_power
+        warm = np.full(48, 10.0)  # COP 4.93 -> cap/COP 1217 W, below it
+
+        self.optim_conf["minimum_power_of_deferrable_loads"] = [min_power, 0]
+        opt, _, _ = self._run_thermal_battery_cap(cap, outdoor_temps=cold)
+        self.assertEqual(opt.optim_status, "Optimal")
+
+        df = self.df_input_data_dayahead.copy()
+        df["outdoor_temperature_forecast"] = warm
+        prices = np.full(48, 0.30)
+        prices[8:11] = 0.01
+        with self.assertLogs(opt.logger, level="WARNING") as logs:
+            opt.perform_optimization(
+                df,
+                self.p_pv_forecast.values.ravel(),
+                self.p_load_forecast.values.ravel(),
+                prices,
+                df[opt.var_prod_price].values,
+            )
+        self.assertTrue(
+            any("max_thermal_power allows" in line for line in logs.output),
+            f"expected the capped-level warning, got: {logs.output}",
+        )
+
+    def test_thermal_battery_cap_releases_a_forced_run_at_a_step_it_cannot_serve(self):
+        """A forced run pinned where `max_thermal_power` leaves less than
+        `min_power` must be released, not left to make the model infeasible.
+
+        6000 W of thermal ceiling at 10 C outdoor is cap/COP = 1217 W, below a
+        1500 W minimum, so step 0 cannot run. The min-on remainder still pins it on
+        there (the load is currently running), and before the release both the
+        solve and the relaxed retry returned Infeasible.
+        """
+        cap = 6000.0
+        min_power = 1500.0
+        self.optim_conf["minimum_power_of_deferrable_loads"] = [min_power, 0]
+        self.optim_conf["def_minimum_on_time"] = [2, 0]
+        self.optim_conf["def_current_state"] = [True, False]
+        self.optim_conf["def_current_on_timesteps"] = [1, 0]
+
+        opt, _, _ = self._run_thermal_battery_cap(cap, outdoor_temps=np.zeros(48))
+        self.assertEqual(opt.optim_status, "Optimal")
+        # At 0 C cap/COP is 1704 W, above the minimum, so the forced run stands.
+        np.testing.assert_array_equal(
+            np.asarray(opt.param_running_lb[0].value) > 0, [True] + [False] * 47
+        )
+
+        warm_step = np.zeros(48)
+        warm_step[0] = 10.0
+        df = self.df_input_data_dayahead.copy()
+        df["outdoor_temperature_forecast"] = warm_step
+        prices = np.full(48, 0.30)
+        prices[8:11] = 0.01
+        res = opt.perform_optimization(
+            df,
+            self.p_pv_forecast.values.ravel(),
+            self.p_load_forecast.values.ravel(),
+            prices,
+            df[opt.var_prod_price].values,
+        )
+        self.assertEqual(opt.optim_status, "Optimal")
+        np.testing.assert_array_equal(
+            opt._capped_steps_below_min_power(0, 48), [True] + [False] * 47
+        )
+        self.assertFalse(
+            np.any(np.asarray(opt.param_running_lb[0].value) > 0),
+            "the forced run must end at the step the cap cannot serve",
+        )
+        self.assertEqual(float(res["P_deferrable0"].iloc[0]), 0.0)
+
+    def test_thermal_battery_cap_releases_a_forced_run_on_the_first_solve(self):
+        """The capped-load registry is filled by the constraint build, which runs
+        after the per-solve parameter update, so the release has to run after the
+        build: on a process's first plan that registry does not exist yet."""
+        cap = 6000.0
+        min_power = 1500.0
+        self.optim_conf["minimum_power_of_deferrable_loads"] = [min_power, 0]
+        self.optim_conf["def_minimum_on_time"] = [2, 0]
+        self.optim_conf["def_current_state"] = [True, False]
+        self.optim_conf["def_current_on_timesteps"] = [1, 0]
+
+        # Only step 0 is warm: cap/COP = 1217 W there, below the 1500 W minimum,
+        # while every cold step can still run at 1704 W.
+        warm_step = np.zeros(48)
+        warm_step[0] = 10.0
+        opt, res, _ = self._run_thermal_battery_cap(cap, outdoor_temps=warm_step)
+        self.assertEqual(opt.optim_status, "Optimal")
+        self.assertFalse(
+            np.any(np.asarray(opt.param_running_lb[0].value) > 0),
+            "the forced run must end at the step the cap cannot serve",
+        )
+        self.assertEqual(float(res["P_deferrable0"].iloc[0]), 0.0)
+
+    def test_thermal_battery_max_thermal_power_must_be_positive_and_finite(self):
+        """A non-positive or non-finite `max_thermal_power` is a configuration
+        error: NaN slips past a `<= 0` test and then crashes CVXPY on the nonneg
+        ON-level Parameter, while inf would silently disable the cap."""
+        thermal_config = {
+            "start_temperature": 19.0,
+            "supply_temperature": 35.0,
+            "volume": 50.0,
+            "specific_heating_demand": 150.0,
+            "area": 100.0,
+            "min_temperatures": [18.0] * 48,
+            "max_temperatures": [22.0] * 48,
+            "max_thermal_power": 0.0,
+        }
+        for bad in (0.0, -1.0, float("nan"), float("inf")):
+            thermal_config["max_thermal_power"] = bad
+            with self.assertRaises(ValueError) as ctx:
+                self.run_thermal_battery_optimization(thermal_config, outdoor_temps=np.zeros(48))
+            self.assertIn("max_thermal_power", str(ctx.exception))
+
     def test_thermal_battery_infeasible_temperature_constraints(self):
         """Test optimizer handles infeasible thermal battery configuration (min_temperatures > max_temperatures)."""
         self.df_input_data_dayahead = self.prepare_forecast_data()
@@ -8542,13 +8973,11 @@ class TestOptimization(unittest.IsolatedAsyncioTestCase):
         unit_load_cost = self.df_input_data_dayahead[opt.var_load_cost].values
         unit_prod_price = self.df_input_data_dayahead[opt.var_prod_price].values
 
+        p_pv = self.p_pv_forecast.values.ravel()
+        p_load = self.p_load_forecast.values.ravel()
         with self.assertRaises(ValueError):
             opt.perform_optimization(
-                self.df_input_data_dayahead,
-                self.p_pv_forecast.values.ravel(),
-                self.p_load_forecast.values.ravel(),
-                unit_load_cost,
-                unit_prod_price,
+                self.df_input_data_dayahead, p_pv, p_load, unit_load_cost, unit_prod_price
             )
 
     def test_thermal_battery_inertia_q_input_initial(self):
@@ -9222,14 +9651,9 @@ class TestOptimization(unittest.IsolatedAsyncioTestCase):
         # If this fails, the solver is "leaking" energy from the battery to satisfy SOC constraints
         # without passing it through the inverter variable to avoid the stress cost.
         for name, res in [("No Stress", opt_res_no_stress), ("With Stress", opt_res_with_stress)]:
-            try:
+            with self.subTest(optimization=name):
                 assert_series_equal(
                     res["P_batt"], res["P_hybrid_inverter"], check_names=False, atol=1e-3
-                )
-            except AssertionError as e:
-                self.fail(
-                    f"{name} optimization failed P_batt == P_hybrid_inverter check. "
-                    f"Likely missing constraint on P_hybrid_inverter.\n{e}"
                 )
 
         # Without stress cost: should discharge at max power in the most expensive period
@@ -9751,58 +10175,52 @@ class TestOptimization(unittest.IsolatedAsyncioTestCase):
         def_end_timestep = [n_steps] * 7
 
         # Run Optimization
-        try:
-            opt_res = opt.perform_naive_mpc_optim(
-                df_extended,
-                P_PV,
-                P_Load,
-                prediction_horizon=n_steps,
-                def_total_timestep=def_total_timestep,
-                def_start_timestep=def_start_timestep,
-                def_end_timestep=def_end_timestep,
+        opt_res = opt.perform_naive_mpc_optim(
+            df_extended,
+            P_PV,
+            P_Load,
+            prediction_horizon=n_steps,
+            def_total_timestep=def_total_timestep,
+            def_start_timestep=def_start_timestep,
+            def_end_timestep=def_end_timestep,
+        )
+
+        # Assertions - accept both Optimal (MIP gap may help) and Optimal (Relaxed)
+        status = opt_res["optim_status"].iloc[0]
+        self.assertIn(
+            status,
+            ["Optimal", "Optimal (Relaxed)", "Optimal (Incumbent)"],
+            f"Expected Optimal or a fallback/incumbent status, got {status}",
+        )
+
+        # Check Load 0
+        p_def_0 = opt_res["P_deferrable0"]
+
+        # Since we might have fallen back to relaxed LP, strict timestep counting
+        # can be off by +/- 1 due to continuous "smearing" of energy.
+        # Instead, verify the Total Energy matches the requirement.
+        # Target: 24 steps * 3000 W
+        total_energy_delivered = p_def_0.sum()
+        target_energy = 24 * 3000
+
+        # Allow small numerical tolerance (e.g. 1%)
+        self.assertAlmostEqual(total_energy_delivered, target_energy, delta=target_energy * 0.01)
+
+        # Active-step count and peak power are invariants of the integer
+        # (MILP) solution only. When the solver falls back to a relaxed LP,
+        # energy is "smeared" across partial steps, so neither the step
+        # count nor the peak power is constrained; the total-energy check
+        # above is the invariant in that case.
+        steps_active = (p_def_0 > 10.0).sum()  # 10 W threshold ignores noise
+        max_power = p_def_0.max()
+        if status == "Optimal":
+            self.assertTrue(
+                23 <= steps_active <= 25,
+                f"Expected ~24 active steps, got {steps_active}",
             )
+            self.assertAlmostEqual(max_power, 3000.0, delta=1.0)
 
-            # Assertions - accept both Optimal (MIP gap may help) and Optimal (Relaxed)
-            status = opt_res["optim_status"].iloc[0]
-            self.assertIn(
-                status,
-                ["Optimal", "Optimal (Relaxed)", "Optimal (Incumbent)"],
-                f"Expected Optimal or a fallback/incumbent status, got {status}",
-            )
-
-            # Check Load 0
-            p_def_0 = opt_res["P_deferrable0"]
-
-            # Since we might have fallen back to relaxed LP, strict timestep counting
-            # can be off by +/- 1 due to continuous "smearing" of energy.
-            # Instead, verify the Total Energy matches the requirement.
-            # Target: 24 steps * 3000 W
-            total_energy_delivered = p_def_0.sum()
-            target_energy = 24 * 3000
-
-            # Allow small numerical tolerance (e.g. 1%)
-            self.assertAlmostEqual(
-                total_energy_delivered, target_energy, delta=target_energy * 0.01
-            )
-
-            # Active-step count and peak power are invariants of the integer
-            # (MILP) solution only. When the solver falls back to a relaxed LP,
-            # energy is "smeared" across partial steps, so neither the step
-            # count nor the peak power is constrained; the total-energy check
-            # above is the invariant in that case.
-            steps_active = (p_def_0 > 10.0).sum()  # 10 W threshold ignores noise
-            max_power = p_def_0.max()
-            if status == "Optimal":
-                self.assertTrue(
-                    23 <= steps_active <= 25,
-                    f"Expected ~24 active steps, got {steps_active}",
-                )
-                self.assertAlmostEqual(max_power, 3000.0, delta=1.0)
-
-            self.assertIn("predicted_temp_heater6", opt_res.columns)
-
-        except Exception as e:
-            self.fail(f"Complex optimization failed with error: {e}")
+        self.assertIn("predicted_temp_heater6", opt_res.columns)
 
     def test_perform_naive_mpc_optim_complex_case_with_inactive_loads(self):
         """
@@ -10072,25 +10490,21 @@ class TestOptimization(unittest.IsolatedAsyncioTestCase):
         unit_load_cost = self.df_input_data_dayahead[self.opt.var_load_cost].values
         unit_prod_price = self.df_input_data_dayahead[self.opt.var_prod_price].values
 
-        try:
-            self.opt_res_dayahead = self.opt.perform_optimization(
-                self.df_input_data_dayahead,
-                self.p_pv_forecast.values.ravel(),
-                self.p_load_forecast.values.ravel(),
-                unit_load_cost,
-                unit_prod_price,
-            )
+        self.opt_res_dayahead = self.opt.perform_optimization(
+            self.df_input_data_dayahead,
+            self.p_pv_forecast.values.ravel(),
+            self.p_load_forecast.values.ravel(),
+            unit_load_cost,
+            unit_prod_price,
+        )
 
-            # SUCCESS CRITERIA: The optimization finished without crashing
-            self.assertEqual(self.opt.optim_status, "Optimal")
-            self.assertIn("P_deferrable0", self.opt_res_dayahead.columns)
+        # SUCCESS CRITERIA: The optimization finished without crashing
+        self.assertEqual(self.opt.optim_status, "Optimal")
+        self.assertIn("P_deferrable0", self.opt_res_dayahead.columns)
 
-            # We use GreaterEqual because 0 is a valid result if costs are high
-            # The important part is that we got a result, not what the result is.
-            self.assertGreaterEqual(self.opt_res_dayahead["P_deferrable0"].sum(), 0)
-
-        except Exception as e:
-            self.fail(f"Optimization failed when handling NaN temperatures: {e}")
+        # We use GreaterEqual because 0 is a valid result if costs are high
+        # The important part is that we got a result, not what the result is.
+        self.assertGreaterEqual(self.opt_res_dayahead["P_deferrable0"].sum(), 0)
 
     def test_thermal_battery_with_partial_nan_data(self):
         """Test thermal battery optimization where some (but not all) temperature data is missing."""
@@ -10124,17 +10538,14 @@ class TestOptimization(unittest.IsolatedAsyncioTestCase):
         unit_load_cost = self.df_input_data_dayahead[self.opt.var_load_cost].values
         unit_prod_price = self.df_input_data_dayahead[self.opt.var_prod_price].values
 
-        try:
-            self.opt.perform_optimization(
-                self.df_input_data_dayahead,
-                self.p_pv_forecast.values.ravel(),
-                self.p_load_forecast.values.ravel(),
-                unit_load_cost,
-                unit_prod_price,
-            )
-            self.assertEqual(self.opt.optim_status, "Optimal")
-        except Exception as e:
-            self.fail(f"Optimization failed with partial NaN data: {e}")
+        self.opt.perform_optimization(
+            self.df_input_data_dayahead,
+            self.p_pv_forecast.values.ravel(),
+            self.p_load_forecast.values.ravel(),
+            unit_load_cost,
+            unit_prod_price,
+        )
+        self.assertEqual(self.opt.optim_status, "Optimal")
 
     def test_thermal_battery_soft_constraints(self):
         """Test thermal_battery with desired_temperatures and overshoot penalty."""
@@ -10773,23 +11184,737 @@ class TestOptimization(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(groups[0]["mutual_exclusion"])
 
     async def test_deferrable_load_group_validation_overlapping_groups(self):
-        """Test that a load in multiple groups raises error."""
+        """A load can be in several budget groups, but in only one mutual exclusion
+        group, in config.json (#1366; budget overlap was refused before)."""
+        budget_groups = [
+            {"names": ["deferrable0", "deferrable1"], "max_power": 2500},
+            {"names": ["deferrable1", "deferrable2"], "max_power": 2000},
+        ]
+        params = await self._build_params_with_groups(budget_groups, number_of_deferrable_loads=3)
+        self.assertEqual(params["optim_conf"]["deferrable_load_groups"], budget_groups)
+        # A budget group may overlap one mutual exclusion group.
+        await self._build_params_with_groups(
+            [
+                {"names": ["deferrable0", "deferrable1"], "mutual_exclusion": True},
+                {"names": ["deferrable1", "deferrable2"], "max_power": 2000},
+            ],
+            number_of_deferrable_loads=3,
+        )
         with self.assertRaises(ValueError):
             await self._build_params_with_groups(
                 [
-                    {
-                        "names": ["deferrable0", "deferrable1"],
-                        "max_power": 2500,
-                        "mutual_exclusion": False,
-                    },
-                    {
-                        "names": ["deferrable1", "deferrable2"],
-                        "max_power": 2000,
-                        "mutual_exclusion": False,
-                    },
+                    {"names": ["deferrable0", "deferrable1"], "mutual_exclusion": True},
+                    {"names": ["deferrable1", "deferrable2"], "mutual_exclusion": True},
                 ],
                 number_of_deferrable_loads=3,
             )
+
+    def test_deferrable_load_group_overlapping_budgets_both_hold(self):
+        """Two overlapping budget groups each hold at every step (#1366)."""
+        self.optim_conf.update(
+            {
+                "treat_deferrable_load_as_semi_cont": [False, False],
+                "set_deferrable_load_single_constant": [False, False],
+                "nominal_power_of_deferrable_loads": [3000.0, 2400.0],
+                "minimum_power_of_deferrable_loads": [0, 0],
+                "operating_hours_of_each_deferrable_load": [3, 2],
+                "deferrable_load_groups": [
+                    {"names": ["deferrable0", "deferrable1"], "max_power": 3300},
+                    {"names": ["deferrable1"], "max_power": 1500},
+                ],
+            }
+        )
+        opt = self.create_optimization()
+        res = opt.perform_dayahead_forecast_optim(
+            self.prepare_forecast_data(), self.p_pv_forecast, self.p_load_forecast
+        )
+        self.assertIn(opt.optim_status, VALID_OPTIMAL_STATUSES)
+        self.assertLessEqual((res["P_deferrable0"] + res["P_deferrable1"]).max(), 3300 + 1e-3)
+        self.assertLessEqual(res["P_deferrable1"].max(), 1500 + 1e-3)
+        # 2 h at 2400 W delivered under a 1500 W cap: the load spreads out.
+        self.assertAlmostEqual(res["P_deferrable1"].sum() * 0.5, 4800, delta=1)
+
+    # ---- #1366: batteries, weights and per-step lists in deferrable_load_groups ----
+
+    def _setup_shared_supply(self, groups):
+        """Two loads and a battery on one supply, sized like #1334: a 3 kW charger,
+        a 2.4 kW appliance and a 2.4 kW battery, all wanting a 3 h cheap window."""
+        self.plant_conf.update(
+            {
+                "battery_nominal_energy_capacity": 5000,
+                "battery_charge_power_max": 2400,
+                "battery_discharge_power_max": 2400,
+                "battery_minimum_state_of_charge": 0.1,
+                "battery_maximum_state_of_charge": 0.95,
+                "maximum_power_from_grid": 9000,
+                "inverter_is_hybrid": False,
+            }
+        )
+        self.optim_conf.update(
+            {
+                "set_use_battery": True,
+                "number_of_deferrable_loads": 2,
+                "treat_deferrable_load_as_semi_cont": [False, False],
+                "set_deferrable_load_single_constant": [False, False],
+                "nominal_power_of_deferrable_loads": [3000.0, 2400.0],
+                "operating_hours_of_each_deferrable_load": [3, 2],
+                "start_timesteps_of_each_deferrable_load": [0, 0],
+                "end_timesteps_of_each_deferrable_load": [0, 0],
+                "minimum_power_of_deferrable_loads": [0, 0],
+                "set_deferrable_startup_penalty": [False, False],
+                "deferrable_load_groups": groups,
+            }
+        )
+
+    def _solve_shared_supply(self, opt, soc_init=0.1, soc_final=0.9):
+        n = 48
+        unit_load_cost = np.full(n, 0.40)
+        unit_load_cost[4:10] = 0.05
+        return opt.perform_optimization(
+            self.prepare_forecast_data(),
+            np.zeros(n),
+            np.full(n, 300.0),
+            unit_load_cost,
+            np.zeros(n),
+            soc_init=soc_init,
+            soc_final=soc_final,
+        )
+
+    def test_deferrable_load_group_counts_battery_charging(self):
+        """A battery member's charging counts against the group's max_power (#1366).
+
+        Before #1366 a battery could not be a member, so the same 5 kW supply could only
+        be described by a group on the two loads, and loads plus battery charging went
+        over it (7.4 kW in the #1334 test). The fallback below builds that config, so on
+        the old code this fails on the budget assertion, not on the battery name.
+        """
+        if hasattr(utils, "parse_deferrable_group_member"):
+            names = ["deferrable0", "deferrable1", "battery0"]
+        else:
+            names = ["deferrable0", "deferrable1"]
+        self._setup_shared_supply([{"names": names, "max_power": 5000}])
+        opt = self.create_optimization()
+        res = self._solve_shared_supply(opt)
+        self.assertEqual(opt.optim_status, "Optimal")
+        loads = res["P_deferrable0"] + res["P_deferrable1"]
+        charge = (-res["P_batt"]).clip(lower=0)
+        self.assertLessEqual((loads + charge).max(), 5000 + 1e-3)
+        # The battery still charges: the cap is shared, not a ban.
+        self.assertGreater(charge.max(), 1000)
+
+    def test_deferrable_load_group_battery_discharge_netting_is_opt_in(self):
+        """By default discharge does not make room in the budget; discharge -1 nets it.
+
+        An on/off 2000 W load under a 1000 W budget can only run while the battery
+        discharges at least 1000 W into the same supply, and only with netting on.
+        """
+        self.plant_conf.update(
+            {
+                "battery_nominal_energy_capacity": 5000,
+                "battery_charge_power_max": 2400,
+                "battery_discharge_power_max": 2400,
+                "inverter_is_hybrid": False,
+            }
+        )
+        for discharge_weight in (0.0, -1.0):
+            with self.subTest(discharge=discharge_weight):
+                self.optim_conf.update(
+                    {
+                        "set_use_battery": True,
+                        "treat_deferrable_load_as_semi_cont": [True, False],
+                        "set_deferrable_load_single_constant": [False, False],
+                        "nominal_power_of_deferrable_loads": [2000.0, 750.0],
+                        "minimum_power_of_deferrable_loads": [0, 0],
+                        "operating_hours_of_each_deferrable_load": [2, 0],
+                        "start_timesteps_of_each_deferrable_load": [0, 0],
+                        "end_timesteps_of_each_deferrable_load": [0, 0],
+                        "deferrable_load_groups": [
+                            {
+                                "names": ["deferrable0", "battery0"],
+                                "max_power": 1000,
+                                "weights": {
+                                    "battery0": {"charge": 1.0, "discharge": discharge_weight}
+                                },
+                            }
+                        ],
+                    }
+                )
+                opt = self.create_optimization()
+                res = self._solve_shared_supply(opt, soc_init=0.9, soc_final=0.5)
+                self.assertIn(opt.optim_status, VALID_OPTIMAL_STATUSES)
+                load = res["P_deferrable0"]
+                charge = (-res["P_batt"]).clip(lower=0)
+                discharge = res["P_batt"].clip(lower=0)
+                if discharge_weight == 0:
+                    # The 2000 W load never fits: discharge buys no room.
+                    self.assertLessEqual((load + charge).max(), 1000 + 1e-3)
+                else:
+                    self.assertEqual(opt.optim_status, "Optimal")
+                    self.assertGreater(load.max(), 1999)
+                    self.assertLessEqual((load + charge - discharge).max(), 1000 + 1e-3)
+
+    def test_deferrable_load_group_weight_scales_member(self):
+        """A weight counts a member at a share of its power (#1366): a 3 kW three-phase
+        load at a third on one phase's 1 kW budget. Without the weight the load cannot
+        deliver its energy in the window, so the old code ends Infeasible."""
+        self.optim_conf.update(
+            {
+                "treat_deferrable_load_as_semi_cont": [False, False],
+                "set_deferrable_load_single_constant": [False, False],
+                "nominal_power_of_deferrable_loads": [3000.0, 750.0],
+                "minimum_power_of_deferrable_loads": [0, 0],
+                "operating_hours_of_each_deferrable_load": [3, 0],
+                "start_timesteps_of_each_deferrable_load": [0, 0],
+                "end_timesteps_of_each_deferrable_load": [8, 0],
+                "deferrable_load_groups": [
+                    {
+                        "names": ["deferrable0", "deferrable1"],
+                        "max_power": 1000,
+                        "weights": {"deferrable0": 1 / 3},
+                    }
+                ],
+            }
+        )
+        opt = self.create_optimization()
+        res = opt.perform_dayahead_forecast_optim(
+            self.prepare_forecast_data(), self.p_pv_forecast, self.p_load_forecast
+        )
+        self.assertEqual(opt.optim_status, "Optimal")
+        weighted = res["P_deferrable0"] / 3 + res["P_deferrable1"]
+        self.assertLessEqual(weighted.max(), 1000 + 1e-3)
+        self.assertGreater(res["P_deferrable0"].max(), 1001)
+
+    def test_deferrable_load_group_runtime_list_length(self):
+        """A per-step max_power of the wrong length is refused with both lengths named;
+        a one-entry list still works as a number (#1366)."""
+        self.optim_conf.update(
+            {
+                "treat_deferrable_load_as_semi_cont": [False, False],
+                "deferrable_load_groups": [
+                    {"names": ["deferrable0", "deferrable1"], "max_power": [2500.0] * 47}
+                ],
+            }
+        )
+        opt = self.create_optimization()
+        with self.assertRaises(ValueError) as caught:
+            opt.perform_dayahead_forecast_optim(
+                self.prepare_forecast_data(), self.p_pv_forecast, self.p_load_forecast
+            )
+        self.assertIsInstance(caught.exception, utils.RuntimeParamError)
+        self.assertIn("47 entries", str(caught.exception))
+        self.assertIn("48 timesteps", str(caught.exception))
+        self.optim_conf["deferrable_load_groups"][0]["max_power"] = [2500.0]
+        opt = self.create_optimization()
+        res = opt.perform_dayahead_forecast_optim(
+            self.prepare_forecast_data(), self.p_pv_forecast, self.p_load_forecast
+        )
+        self.assertIn(opt.optim_status, VALID_OPTIMAL_STATUSES)
+        self.assertLessEqual((res["P_deferrable0"] + res["P_deferrable1"]).max(), 2500 + 1e-3)
+        self.assertEqual(getattr(opt, "param_group_max_power", {}), {})
+        # A direct Optimization caller skips treat_runtimeparams: the entries are
+        # checked here too, with the same error.
+        for label, bad in (
+            ("strings", ["2500"] * 48),
+            ("bools", [True] * 48),
+            ("nested", [[1.0, 2.0]] * 48),
+            ("nan", [float("nan")] * 48),
+            ("negative", [-1.0] * 48),
+        ):
+            with self.subTest(label):
+                self.optim_conf["deferrable_load_groups"][0]["max_power"] = bad
+                opt = self.create_optimization()
+                with self.assertRaises(utils.RuntimeParamError) as caught:
+                    opt.perform_dayahead_forecast_optim(
+                        self.prepare_forecast_data(), self.p_pv_forecast, self.p_load_forecast
+                    )
+                self.assertIn("every 'max_power' entry", str(caught.exception))
+
+    def test_deferrable_load_group_per_step_list_parameter(self):
+        """A per-step max_power list goes into a Parameter: each step's entry binds, and
+        a new list on the same object updates it without rebuilding the problem."""
+        limits = [2500.0] * 24 + [0.0] * 24
+        self.optim_conf.update(
+            {
+                "treat_deferrable_load_as_semi_cont": [False, False],
+                "deferrable_load_groups": [
+                    {"names": ["deferrable0", "deferrable1"], "max_power": limits}
+                ],
+            }
+        )
+        opt = self.create_optimization()
+        df = self.prepare_forecast_data()
+        res = opt.perform_dayahead_forecast_optim(df, self.p_pv_forecast, self.p_load_forecast)
+        self.assertIn(opt.optim_status, VALID_OPTIMAL_STATUSES)
+        combined = (res["P_deferrable0"] + res["P_deferrable1"]).to_numpy()
+        self.assertTrue((combined <= np.array(limits) + 1e-3).all())
+        prob = opt.prob
+        # Swap the halves: the same problem object, the new values bind.
+        swapped = limits[24:] + limits[:24]
+        opt.optim_conf["deferrable_load_groups"][0]["max_power"] = swapped
+        res = opt.perform_dayahead_forecast_optim(df, self.p_pv_forecast, self.p_load_forecast)
+        self.assertIn(opt.optim_status, VALID_OPTIMAL_STATUSES)
+        self.assertIs(opt.prob, prob)
+        combined = (res["P_deferrable0"] + res["P_deferrable1"]).to_numpy()
+        self.assertTrue((combined <= np.array(swapped) + 1e-3).all())
+        self.assertGreater(combined[24:].max(), 1)
+        # Back to a scalar: the Parameter is dropped and the problem is rebuilt.
+        opt.optim_conf["deferrable_load_groups"][0]["max_power"] = 2500.0
+        opt.perform_dayahead_forecast_optim(df, self.p_pv_forecast, self.p_load_forecast)
+        self.assertIsNot(opt.prob, prob)
+        self.assertEqual(opt.param_group_max_power, {})
+
+    def test_deferrable_load_group_per_step_list_no_limit_steps_stay_finite(self):
+        """An inf entry in a per-step max_power list means no limit at that step
+        (#1366). cvxpy before 1.9 refuses inf in a nonneg Parameter, so the step gets
+        a finite value above anything the group can draw: both loads at full power and
+        the battery at full charge, twice, plus 1 W. It never binds, and the next list
+        on the same problem moves the no-limit steps."""
+        self._setup_shared_supply(
+            [
+                {
+                    "names": ["deferrable0", "deferrable1", "battery0"],
+                    "max_power": [float("inf")] * 24 + [1500.0] * 24,
+                }
+            ]
+        )
+        ceiling = 2 * (3000.0 + 2400.0 + 2400.0) + 1
+        opt = self.create_optimization()
+        df = self.prepare_forecast_data()
+        res = opt.perform_dayahead_forecast_optim(df, self.p_pv_forecast, self.p_load_forecast)
+        self.assertIn(opt.optim_status, VALID_OPTIMAL_STATUSES)
+        value = opt.param_group_max_power[0].value
+        self.assertTrue(np.isfinite(value).all())
+        np.testing.assert_array_equal(value, [ceiling] * 24 + [1500.0] * 24)
+        charge = (-res["P_batt"]).clip(lower=0)
+        combined = (res["P_deferrable0"] + res["P_deferrable1"] + charge).to_numpy()
+        self.assertLessEqual(combined[24:].max(), 1500 + 1e-3)
+        prob = opt.prob
+        opt.optim_conf["deferrable_load_groups"][0]["max_power"] = [1500.0] * 24 + [
+            float("inf")
+        ] * 24
+        opt.perform_dayahead_forecast_optim(df, self.p_pv_forecast, self.p_load_forecast)
+        self.assertIs(opt.prob, prob)
+        np.testing.assert_array_equal(
+            opt.param_group_max_power[0].value, [1500.0] * 24 + [ceiling] * 24
+        )
+
+    def test_deferrable_load_group_one_of_two_per_step_lists_back_to_a_scalar(self):
+        """Two per-step groups, then the first goes back to a number on the same
+        Optimization (#1366): only the second keeps its Parameter, the problem is
+        rebuilt, and each group is held by its own limit. deferrable0 can only start
+        at step 12, so the cheapest steps (0 to 11) would go to deferrable1, but the
+        second list is 0 there. After step 24 the loads run above the first list's
+        1000 W, so a stale first list would show."""
+        n = 48
+        first = [2500.0] * 24 + [1000.0] * 24
+        second = [0.0] * 12 + [3000.0] * 36
+        self.optim_conf.update(
+            {
+                "treat_deferrable_load_as_semi_cont": [False, False],
+                "operating_hours_of_each_deferrable_load": [4, 2],
+                "start_timesteps_of_each_deferrable_load": [12, 0],
+                "end_timesteps_of_each_deferrable_load": [0, 0],
+                "deferrable_load_groups": [
+                    {"names": ["deferrable0", "deferrable1"], "max_power": first},
+                    {"names": ["deferrable1"], "max_power": second},
+                ],
+            }
+        )
+        unit_load_cost = np.full(n, 0.40)
+        unit_load_cost[:12] = 0.05
+        unit_load_cost[24:36] = 0.10
+
+        def solve():
+            return opt.perform_optimization(
+                self.prepare_forecast_data(),
+                np.zeros(n),
+                np.full(n, 300.0),
+                unit_load_cost,
+                np.zeros(n),
+            )
+
+        opt = self.create_optimization()
+        solve()
+        self.assertIn(opt.optim_status, VALID_OPTIMAL_STATUSES)
+        self.assertEqual(sorted(opt.param_group_max_power), [0, 1])
+        prob = opt.prob
+        opt.optim_conf["deferrable_load_groups"][0]["max_power"] = 1500.0
+        res = solve()
+        self.assertIn(opt.optim_status, VALID_OPTIMAL_STATUSES)
+        self.assertIsNot(opt.prob, prob)
+        self.assertEqual(list(opt.param_group_max_power), [1])
+        np.testing.assert_array_equal(opt.param_group_max_power[1].value, second)
+        self.assertTrue(any(p is opt.param_group_max_power[1] for p in opt.prob.parameters()))
+        d0, d1 = res["P_deferrable0"].to_numpy(), res["P_deferrable1"].to_numpy()
+        combined = d0 + d1
+        self.assertLessEqual(combined.max(), 1500 + 1e-3)
+        self.assertAlmostEqual(d1.sum() * 0.5, 750.0 * 2, delta=1)
+        self.assertLessEqual(d1[:12].max(), 1e-3)
+        self.assertTrue((d1 <= np.array(second) + 1e-3).all())
+        self.assertGreater(combined[24:].max(), 1000 + 1)
+
+    def test_deferrable_load_group_battery_term_survives_relaxed_retry(self):
+        """The relaxed retry rebuilds the group row with the battery term (#1366)."""
+        self._setup_shared_supply(
+            [{"names": ["deferrable0", "deferrable1", "battery0"], "max_power": 5000}]
+        )
+        opt = self.create_optimization()
+        with mock.patch.object(Optimization, "_needs_relaxed_retry", return_value=True):
+            res = self._solve_shared_supply(opt)
+        self.assertEqual(opt.optim_status, "Optimal (Relaxed)")
+        loads = res["P_deferrable0"] + res["P_deferrable1"]
+        charge = (-res["P_batt"]).clip(lower=0)
+        self.assertLessEqual((loads + charge).max(), 5000 + 1e-3)
+        self.assertGreater(charge.max(), 1000)
+
+    def test_deferrable_load_group_forced_power_above_budget_fails_clearly(self):
+        """Power forced into a step above the group's max_power ends Infeasible, as
+        before, and the log names the budget groups as the likely cause (#1366). The
+        budget is only below the pin at the first step, so without the pin the same
+        case solves."""
+        self.optim_conf.update(
+            {
+                "treat_deferrable_load_as_semi_cont": [False, False],
+                "operating_hours_of_each_deferrable_load": [2, 0],
+                "deferrable_load_groups": [
+                    {"names": ["deferrable0", "deferrable1"], "max_power": [500.0] + [5000.0] * 47}
+                ],
+            }
+        )
+        df = self.prepare_forecast_data()
+        opt = self.create_optimization()
+        opt.perform_dayahead_forecast_optim(df, self.p_pv_forecast, self.p_load_forecast)
+        self.assertIn(opt.optim_status, VALID_OPTIMAL_STATUSES)
+        # Pin load 0 at 1500 W now (below its nominal power, so the pin is kept).
+        self.optim_conf["def_current_power"] = [1500.0, 0.0]
+        opt = self.create_optimization()
+        with self.assertLogs(logger, level="WARNING") as logs:
+            opt.perform_dayahead_forecast_optim(df, self.p_pv_forecast, self.p_load_forecast)
+        self.assertEqual(opt.optim_status, "Infeasible")
+        self.assertTrue(
+            any("deferrable_load_groups [0] set a max_power" in line for line in logs.output),
+            logs.output,
+        )
+
+    def test_deferrable_load_group_battery_adds_no_binaries(self):
+        """A battery member adds one linear row and no variables (#1366)."""
+
+        def counts(groups):
+            self._setup_shared_supply(groups)
+            opt = self.create_optimization()
+            self._solve_shared_supply(opt)
+            variables = opt.prob.variables()
+            booleans = sum(v.size for v in variables if v.attributes.get("boolean"))
+            return sum(v.size for v in variables), booleans, opt.optim_status
+
+        loads_only = counts([{"names": ["deferrable0", "deferrable1"], "max_power": 5000}])
+        with_battery = counts(
+            [{"names": ["deferrable0", "deferrable1", "battery0"], "max_power": 5000}]
+        )
+        self.assertEqual(loads_only, with_battery)
+
+    def test_deferrable_load_group_one_battery_in_two_groups_with_different_weights(self):
+        """One battery in two overlapping groups, each with its own weights (#1366).
+
+        g0 nets discharge (`discharge: -1`) at 1000 W, so the on/off 2000 W load runs
+        only while the battery discharges at least 1000 W. g1 has default weights at
+        2500 W, so discharging buys no room there: with the load at 2000 W the other
+        load gets at most 500 W, however hard the battery discharges. Both groups are
+        run in both orders, so weights taken from one fixed group fail either way.
+        """
+        self.plant_conf.update(
+            {
+                "battery_nominal_energy_capacity": 5000,
+                "battery_charge_power_max": 2400,
+                "battery_discharge_power_max": 2400,
+                "inverter_is_hybrid": False,
+            }
+        )
+        g0 = {
+            "names": ["deferrable0", "battery0"],
+            "max_power": 1000,
+            "weights": {"battery0": {"discharge": -1.0}},
+        }
+        g1 = {"names": ["deferrable0", "deferrable1", "battery0"], "max_power": 2500}
+        for label, groups in (("netting first", [g0, g1]), ("netting second", [g1, g0])):
+            with self.subTest(label):
+                self.optim_conf.update(
+                    {
+                        "set_use_battery": True,
+                        "treat_deferrable_load_as_semi_cont": [True, False],
+                        "set_deferrable_load_single_constant": [False, False],
+                        "nominal_power_of_deferrable_loads": [2000.0, 1500.0],
+                        "minimum_power_of_deferrable_loads": [0, 0],
+                        "operating_hours_of_each_deferrable_load": [2, 1],
+                        "start_timesteps_of_each_deferrable_load": [0, 0],
+                        "end_timesteps_of_each_deferrable_load": [0, 0],
+                        "deferrable_load_groups": copy.deepcopy(groups),
+                    }
+                )
+                opt = self.create_optimization()
+                res = self._solve_shared_supply(opt, soc_init=0.9, soc_final=0.5)
+                self.assertEqual(opt.optim_status, "Optimal")
+                d0, d1 = res["P_deferrable0"], res["P_deferrable1"]
+                charge = (-res["P_batt"]).clip(lower=0)
+                discharge = res["P_batt"].clip(lower=0)
+                self.assertLessEqual((d0 + charge - discharge).max(), 1000 + 1e-3)
+                self.assertLessEqual((d0 + d1 + charge).max(), 2500 + 1e-3)
+                running = d0 > 1
+                self.assertGreater(d0.max(), 1999)
+                self.assertGreaterEqual(discharge[running].min(), 1000 - 1e-3)
+                # Netting stays in g0: in a step where the load runs (so the battery
+                # discharges at least 1000 W), g1 still leaves the other load only
+                # 500 W. Had g0's netting leaked into g1, that discharge would free
+                # 1000 W more there and the other load could run at its full 1500 W.
+                t = int(np.argmax(running.to_numpy()))
+                p_def = opt.vars["p_deferrable"]
+                probe = cp.Problem(
+                    cp.Maximize(p_def[1][t]), [*opt.prob.constraints, p_def[0][t] == 2000]
+                )
+                probe.solve(solver=cp.HIGHS)
+                self.assertEqual(probe.status, "optimal")
+                self.assertAlmostEqual(probe.value, 500, delta=1e-3)
+                # Without the load in that step the other load may take its 1500 W.
+                probe = cp.Problem(
+                    cp.Maximize(p_def[1][t]), [*opt.prob.constraints, p_def[0][t] == 0]
+                )
+                probe.solve(solver=cp.HIGHS)
+                self.assertAlmostEqual(probe.value, 1500, delta=1e-3)
+
+    def test_deferrable_load_group_names_the_second_battery(self):
+        """`battery1` is the second battery (#1366): the group row holds its charging,
+        not the first battery's, nor both together."""
+        self._setup_shared_supply([{"names": ["deferrable0", "battery1"], "max_power": 2000}])
+        self.plant_conf["number_of_batteries"] = 2
+        self.optim_conf["operating_hours_of_each_deferrable_load"] = [3, 0]
+        opt = self.create_optimization()
+        res = self._solve_shared_supply(opt)
+        self.assertEqual(opt.optim_status, "Optimal")
+        charge0 = (-res["P_batt_0"]).clip(lower=0)
+        charge1 = (-res["P_batt_1"]).clip(lower=0)
+        self.assertLessEqual((res["P_deferrable0"] + charge1).max(), 2000 + 1e-3)
+        # battery0 is outside the group: it charges at full power in the cheap window.
+        self.assertGreater(charge0.max(), 2000 + 1)
+        self.assertGreater(charge1.max(), 100)
+
+    def test_deferrable_load_group_battery_charge_weight_below_one(self):
+        """A battery charge weight below 1 counts that share of charging (#1366): at
+        0.5 the battery charges at its full 2400 W under a 1200 W budget, where the
+        unit weight caps it at 1200 W. The cheap window is two steps, too short to
+        fill the battery, so the plan charges as hard as the row allows there."""
+        n = 48
+        unit_load_cost = np.full(n, 0.40)
+        unit_load_cost[4:6] = 0.05
+        for charge_weight, cap in ((0.5, 2400), (1.0, 1200)):
+            with self.subTest(charge=charge_weight):
+                self._setup_shared_supply(
+                    [
+                        {
+                            "names": ["deferrable0", "battery0"],
+                            "max_power": 1200,
+                            "weights": {"battery0": {"charge": charge_weight}},
+                        }
+                    ]
+                )
+                self.optim_conf["operating_hours_of_each_deferrable_load"] = [0, 0]
+                opt = self.create_optimization()
+                res = opt.perform_optimization(
+                    self.prepare_forecast_data(),
+                    np.zeros(n),
+                    np.full(n, 300.0),
+                    unit_load_cost,
+                    np.zeros(n),
+                    soc_init=0.1,
+                    soc_final=0.9,
+                )
+                self.assertEqual(opt.optim_status, "Optimal")
+                charge = (-res["P_batt"]).clip(lower=0)
+                self.assertLessEqual(
+                    (res["P_deferrable0"] + charge_weight * charge).max(), 1200 + 1e-3
+                )
+                self.assertAlmostEqual(charge.iloc[4:6].min(), cap, delta=1)
+                self.assertLessEqual(charge.max(), cap + 1e-3)
+
+    def test_deferrable_load_group_battery_budget_with_a_mutex_group(self):
+        """A battery belongs in a budget group next to a mutex group on the same
+        loads (#1366): at most one load runs per step and loads plus charging stay
+        within 5000 W, in the normal solve and in the relaxed retry. 3000 W + 1500 W
+        fits the budget, so only the mutex group keeps them apart; 3000 W + 2400 W of
+        charging does not, so the budget binds."""
+        groups = [
+            {"names": ["deferrable0", "deferrable1"], "mutual_exclusion": True},
+            {"names": ["deferrable0", "deferrable1", "battery0"], "max_power": 5000},
+        ]
+        for relaxed in (False, True):
+            with self.subTest(relaxed=relaxed):
+                self._setup_shared_supply(copy.deepcopy(groups))
+                self.optim_conf.update(
+                    {
+                        "treat_deferrable_load_as_semi_cont": [True, True],
+                        "nominal_power_of_deferrable_loads": [3000.0, 1500.0],
+                    }
+                )
+                opt = self.create_optimization()
+                with mock.patch.object(Optimization, "_needs_relaxed_retry", return_value=relaxed):
+                    res = self._solve_shared_supply(opt)
+                expected = "Optimal (Relaxed)" if relaxed else "Optimal"
+                self.assertEqual(opt.optim_status, expected)
+                d0, d1 = res["P_deferrable0"], res["P_deferrable1"]
+                charge = (-res["P_batt"]).clip(lower=0)
+                self.assertFalse(((d0 > 1) & (d1 > 1)).any())
+                self.assertLessEqual((d0 + d1 + charge).max(), 5000 + 1e-3)
+                self.assertAlmostEqual(d0.sum() * 0.5, 9000, delta=1)
+                self.assertAlmostEqual(d1.sum() * 0.5, 3000, delta=1)
+                self.assertGreater(charge.max(), 1000)
+
+    def test_deferrable_load_group_battery_availability_with_a_battery_member(self):
+        """Where battery_availability is 0 the battery member adds nothing to the row
+        (#1366): no charging there, the load may take the whole 3000 W budget, and the
+        budget holds at every step. Half the load's cheap steps (4 to 6) are also the
+        battery's, where load plus charging would reach 5400 W without the battery in
+        the group; the other half (30 to 32) is while the battery is away."""
+        self._setup_shared_supply([{"names": ["deferrable0", "battery0"], "max_power": 3000}])
+        self.optim_conf["operating_hours_of_each_deferrable_load"] = [3, 0]
+        opt = self.create_optimization()
+        n = 48
+        unit_load_cost = np.full(n, 0.40)
+        unit_load_cost[4:7] = 0.05  # the load and the battery both want these steps
+        unit_load_cost[30:33] = 0.05  # the rest of the load's window, with the battery away
+        availability = [1.0] * 24 + [0.0] * 24
+        res = opt.perform_optimization(
+            self.prepare_forecast_data(),
+            np.zeros(n),
+            np.full(n, 300.0),
+            unit_load_cost,
+            np.zeros(n),
+            soc_init=0.1,
+            soc_final=0.5,
+            battery_availability=availability,
+        )
+        self.assertEqual(opt.optim_status, "Optimal")
+        load = res["P_deferrable0"]
+        charge = (-res["P_batt"]).clip(lower=0)
+        self.assertLessEqual((load + charge).max(), 3000 + 1e-3)
+        self.assertAlmostEqual((load + charge).iloc[4:7].min(), 3000, delta=1)
+        self.assertLessEqual(res["P_batt"].iloc[24:].abs().max(), 1e-3)
+        self.assertAlmostEqual(load.iloc[30:33].min(), 3000, delta=1)
+        self.assertGreater(charge.iloc[:24].max(), 1000)
+
+    def test_deferrable_load_groups_without_new_fields_build_the_same_problem(self):
+        """Default-is-a-no-op (#1366): every group config valid before #1366 builds the
+        same constraint rows and gives the same plan as the builder before #1366."""
+        defaults = copy.deepcopy(self.optim_conf)
+        three_loads = {
+            "number_of_deferrable_loads": 3,
+            "nominal_power_of_deferrable_loads": [3000.0, 750.0, 1000.0],
+            "operating_hours_of_each_deferrable_load": [4, 2, 2],
+            "treat_deferrable_load_as_semi_cont": [True, True, False],
+            "set_deferrable_load_single_constant": [False, False, False],
+            "set_deferrable_startup_penalty": [0.0, 0.0, 0.0],
+            "set_deferrable_max_startups": [0, 0, 0],
+            "minimum_power_of_deferrable_loads": [0, 0, 0],
+            "start_timesteps_of_each_deferrable_load": [0, 0, 0],
+            "end_timesteps_of_each_deferrable_load": [0, 0, 0],
+            "set_deferrable_load_as_timeseries": [False, False, False],
+            "deferrable_load_max_cost": [0.0, 0.0, 0.0],
+            "is_electric_load": [True, True, True],
+        }
+        d01 = ["deferrable0", "deferrable1"]
+        scenarios = {
+            "no groups": ({}, []),
+            "budget": ({}, [{"names": d01, "max_power": 2500, "mutual_exclusion": False}]),
+            "mutex only": ({}, [{"names": d01, "mutual_exclusion": True}]),
+            "budget and mutex": ({}, [{"names": d01, "max_power": 3200, "mutual_exclusion": True}]),
+            "one-entry list": ({}, [{"names": d01, "max_power": [2500.0]}]),
+            "runtime scalar 0": (
+                {"operating_hours_of_each_deferrable_load": [0, 0]},
+                [{"names": d01, "max_power": 0}],
+            ),
+            "unknown key": ({}, [{"names": d01, "max_power": 2500, "note": "phase 3"}]),
+            "runtime budget overlap": (
+                three_loads,
+                [
+                    {"names": d01, "max_power": 3500},
+                    {"names": ["deferrable1", "deferrable2"], "max_power": 1500},
+                ],
+            ),
+            "overlapping mutex (heat_topology, runtime)": (
+                three_loads,
+                [
+                    {"names": d01, "mutual_exclusion": True},
+                    {"names": ["deferrable1", "deferrable2"], "mutual_exclusion": True},
+                ],
+            ),
+            "battery on, loads-only group": (
+                {"set_use_battery": True},
+                [{"names": d01, "max_power": 2500}],
+            ),
+            "per-step list": ({}, [{"names": d01, "max_power": [3000.0] * 24 + [1500.0] * 24}]),
+            "per-step list with no-limit steps": (
+                {},
+                [{"names": d01, "max_power": [float("inf")] * 24 + [1500.0] * 24}],
+            ),
+            "no-op group (heat_topology without max_combined_power)": (
+                {},
+                [{"names": d01, "mutual_exclusion": False}],
+            ),
+            "no-op group with a repeated name": (
+                {},
+                [{"names": ["deferrable0", "deferrable0"], "mutual_exclusion": False}],
+            ),
+            "mutual_exclusion null": (
+                {},
+                [{"names": d01, "max_power": 2500, "mutual_exclusion": None}],
+            ),
+            "groups an empty object": ({}, {}),
+        }
+        df = self.prepare_forecast_data()
+
+        def solve(overrides, groups, builder):
+            optim_conf = copy.deepcopy(defaults)
+            optim_conf.update(copy.deepcopy(overrides))
+            optim_conf["deferrable_load_groups"] = copy.deepcopy(groups)
+            with mock.patch.object(Optimization, "_add_deferrable_group_constraints", builder):
+                opt = self.create_optimization(optim_conf=optim_conf)
+                res = opt.perform_dayahead_forecast_optim(
+                    df, self.p_pv_forecast, self.p_load_forecast
+                )
+            return opt, res
+
+        for label, (overrides, groups) in scenarios.items():
+            with self.subTest(label):
+                new_opt, new_res = solve(
+                    overrides, groups, Optimization._add_deferrable_group_constraints
+                )
+                old_opt, old_res = solve(overrides, groups, _group_constraints_before_1366)
+                new_data = new_opt.prob.get_problem_data(cp.HIGHS)[0]
+                old_data = old_opt.prob.get_problem_data(cp.HIGHS)[0]
+                self.assertEqual(sorted(new_data), sorted(old_data))
+                for key, old_value in old_data.items():
+                    new_value = new_data[key]
+                    if hasattr(old_value, "toarray"):
+                        self.assertEqual(old_value.shape, new_value.shape, key)
+                        self.assertEqual((old_value != new_value).nnz, 0, key)
+                    elif isinstance(old_value, list):
+                        # bool_vars_idx and int_vars_idx: the same integer columns.
+                        self.assertEqual(old_value, new_value, key)
+                    elif isinstance(old_value, np.ndarray):
+                        # A no-limit step goes into the Parameter as a finite value
+                        # that never binds (cvxpy before 1.9 refuses inf there); the
+                        # old builder kept inf as a constant. Every other entry and
+                        # array is unchanged.
+                        self.assertEqual(old_value.shape, new_value.shape, key)
+                        differs = old_value != new_value
+                        if label == "per-step list with no-limit steps" and differs.any():
+                            nominals = new_opt.optim_conf["nominal_power_of_deferrable_loads"]
+                            ceiling = sum(float(np.max(nominal)) for nominal in nominals[:2])
+                            self.assertTrue(np.isposinf(old_value[differs]).all(), key)
+                            self.assertTrue(np.isfinite(new_value[differs]).all(), key)
+                            self.assertTrue((new_value[differs] > ceiling).all(), key)
+                        else:
+                            self.assertTrue(np.array_equal(old_value, new_value), key)
+                self.assertEqual(new_opt.optim_status, old_opt.optim_status)
+                pd.testing.assert_frame_equal(new_res, old_res, check_exact=False, atol=1e-6)
 
     def test_deferrable_load_groups_mutex_semi_cont(self):
         """Two semi-cont loads in a mutual_exclusion group are never co-active."""
@@ -12738,7 +13863,7 @@ class TestOptimization(unittest.IsolatedAsyncioTestCase):
         load0 = res["P_def_bin2_0"].to_numpy()
         load1 = res["P_def_bin2_1"].to_numpy()
         np.testing.assert_allclose(load0, [1, 0, 1, 0, 1, 0, 1, 0, 0, 0], atol=1e-4)
-        self.assertEqual(round(float(load1.sum())), 4)
+        self.assertAlmostEqual(float(load1.sum()), 4, delta=0.5)
         self.assertGreaterEqual(
             self._min_run_length(load1),
             3,
