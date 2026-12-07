@@ -143,8 +143,7 @@ def test_authenticated_15_minute_battery_and_heat_mpc(mode, monkeypatch):
     )
 
 
-@pytest.mark.asyncio
-async def test_candidate_shared_layout_private_state(tmp_path):
+def test_candidate_shared_layout_private_state(tmp_path):
     shared = tmp_path / "share"
     private = tmp_path / "private"
     shared.mkdir()
@@ -152,20 +151,24 @@ async def test_candidate_shared_layout_private_state(tmp_path):
     conf = {"data_path": shared, "private_path": private}
     csv = shared / "forecast.csv"
     csv.write_text("power\n100\n", encoding="utf-8")
-    await state_files.write_params(
-        conf,
-        tmp_path / "config.json",
-        {"optim_conf": {"set_battery_fleet_exclusive_direction": True}},
-    )
-    await state_files.write_injection(conf, {"results": "test"})
-    assert state_files.ensure_signing_key(conf, logging.getLogger(__name__))
-    key = state_files.signing_key(conf)
-    assert state_files.ensure_signing_key(conf, logging.getLogger(__name__))
-    assert state_files.signing_key(conf) == key
-    assert (await state_files.read_params(conf))["optim_conf"][
-        "set_battery_fleet_exclusive_direction"
-    ] is True
-    assert await state_files.read_injection(conf) == {"results": "test"}
+
+    async def verify_private_state():
+        await state_files.write_params(
+            conf,
+            tmp_path / "config.json",
+            {"optim_conf": {"set_battery_fleet_exclusive_direction": True}},
+        )
+        await state_files.write_injection(conf, {"results": "test"})
+        assert state_files.ensure_signing_key(conf, logging.getLogger(__name__))
+        key = state_files.signing_key(conf)
+        assert state_files.ensure_signing_key(conf, logging.getLogger(__name__))
+        assert state_files.signing_key(conf) == key
+        assert (await state_files.read_params(conf))["optim_conf"][
+            "set_battery_fleet_exclusive_direction"
+        ] is True
+        assert await state_files.read_injection(conf) == {"results": "test"}
+
+    asyncio.run(verify_private_state())
     assert list(shared.iterdir()) == [csv]
     for name in ("params.json", "injection_dict.json", "data_signing.key"):
         assert stat.S_IMODE((private / name).stat().st_mode) == 0o600

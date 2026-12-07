@@ -1,0 +1,246 @@
+"""Replay synthetic EMS payloads through a checkout's real dry-run handler.
+
+From either EMHASS worktree, use its test environment and run the same copy of
+this script. Only Home Assistant is replaced by the checkout's test fixture.
+The script writes JSON lines to stdout and logs to stderr.
+"""
+
+import argparse
+import asyncio
+import json
+import logging
+import sys
+from copy import deepcopy
+from pathlib import Path
+from time import perf_counter
+
+import time_machine
+
+sys.path.insert(0, str(Path.cwd()))
+
+TOKEN = "fixture-token-for-local-ems-replay-only"
+HEADERS = {"Authorization": f"Bearer {TOKEN}"}
+DAY = "2026-11-17T06:00:00+00:00"
+
+
+def payload(n, thermal_cap):
+    source = {
+        "id": "elga",
+        "type": "heatpump",
+        "nominal_power": 1200,
+        "min_power": 440,
+        "treat_as_semi_cont": False,
+        "supply_temperature": 30,
+        "carnot_efficiency": 0.444,
+        "max_thermal_power": thermal_cap,
+        "minimum_on_timesteps": 4,
+    }
+    return {
+        "optimization_time_step": 15,
+        "time_zone": "Europe/Amsterdam",
+        "prediction_horizon": n,
+        "set_use_pv": True,
+        "set_use_battery": True,
+        "number_of_batteries": 2,
+        "inverter_is_hybrid": False,
+        "battery_nominal_energy_capacity": [8000, 8000],
+        "battery_charge_power_max": [2400, 2400],
+        "battery_discharge_power_max": [2400 / 0.8944] * 2,
+        "battery_charge_efficiency": [0.8944] * 2,
+        "battery_discharge_efficiency": [0.8944] * 2,
+        "battery_minimum_state_of_charge": [0.05, 0.05],
+        "battery_maximum_state_of_charge": [1.0, 1.0],
+        "soc_init": [0.35, 0.72],
+        "soc_final": [0.35, 0.72],
+        "set_battery_fleet_exclusive_direction": True,
+        "heat_topology": {
+            "extend_deferrable_loads": True,
+            "sources": [source],
+            "storage": [
+                {
+                    "id": "house",
+                    "thermal_mass": 26.07,
+                    "loss_coefficient": 0.1543,
+                    "thermal_inertia": 0.5,
+                    "start_temperature": 20.2,
+                    "min_temperatures": [19.3],
+                    "max_temperatures": [21.0],
+                }
+            ],
+            "flows": [{"from": "elga", "to": "house"}],
+        },
+        "number_of_deferrable_loads": 4,
+        "nominal_power_of_deferrable_loads": [
+            3200,
+            [300, 1800, 0, 200, 500],
+            [400, 1800, 0, 950],
+            [1050, 950, 0, 700],
+        ],
+        "operating_timesteps_of_each_deferrable_load": [8, 5, 4, 4],
+        "start_timesteps_of_each_deferrable_load": [0, 0, 7, 0],
+        "end_timesteps_of_each_deferrable_load": [34, 45, 50, 56],
+        "def_current_state": [False, False, False, False, True],
+        "def_current_on_timesteps": [0, 0, 0, 0, 2],
+        "outdoor_temperature_forecast": [6.0 + 0.5 * ((i // 12) % 4) for i in range(n)],
+        "pv_power_forecast": [
+            max(0, (3400 if i < 96 else 1400) - 155 * abs(i % 96 - 29)) for i in range(n)
+        ],
+        "load_power_forecast": [700 + 90 * (i % 7) for i in range(n)],
+        "load_cost_forecast": [
+            -0.07 if 11 <= i % 96 <= 24 else 0.39 if 48 <= i % 96 <= 75 else 0.17 for i in range(n)
+        ],
+        "prod_price_forecast": [0.04] * n,
+        "def_current_operating_timesteps": [0] * 5,
+        "lp_solver_timeout": 20,
+        "lp_solver_mip_rel_gap": 0.01,
+        "num_threads": 1,
+    }
+
+
+def scenarios(thermal_cap):
+    base = payload(288, thermal_cap)
+    yield "normal-288", DAY, base
+    yield "extended-480", DAY, payload(480, thermal_cap)
+    for name, changes in (
+        ("nearly-empty", {"soc_init": [0.055, 0.075], "soc_final": [0.055, 0.075]}),
+        ("nearly-full", {"soc_init": [0.975, 0.995], "soc_final": [0.975, 0.995]}),
+        ("blocked", {"battery_availability": [[1] * 48 + [0] * 16 + [1] * 224, 1]}),
+        (
+            "directional",
+            {"battery_discharge_availability": [[1] * 48 + [0] * 24 + [1] * 216, 1]},
+        ),
+        (
+            "sequence-in-progress",
+            {
+                "def_current_state": [False, True, False, False, True],
+                "def_current_on_timesteps": [0, 2, 0, 0, 2],
+                "def_current_operating_timesteps": [0, 2, 0, 0, 0],
+            },
+        ),
+        ("thermal-off", {"def_current_state": [False] * 5, "def_current_on_timesteps": [0] * 5}),
+        (
+            "infeasible",
+            {
+                "maximum_power_from_grid": 10,
+                "pv_power_forecast": [0] * 288,
+                "battery_availability": [0, 0],
+            },
+        ),
+    ):
+        yield name, DAY, {**deepcopy(base), **changes}
+    near_end = payload(48, thermal_cap)
+    near_end["def_current_state"] = [False] * 5
+    near_end["def_current_on_timesteps"] = [0] * 5
+    near_end["def_availability"] = [1, 1, 1, 1, [0] * 46 + [1, 1]]
+    near_end["load_cost_forecast"][-2:] = [-0.5, -0.5]
+    yield "thermal-horizon-end", DAY, near_end
+    next_tick = deepcopy(base)
+    next_tick["def_current_on_timesteps"][-1] = 3
+    next_tick["soc_init"] = [0.36, 0.71]
+    yield "rolling-15m", "2026-11-17T06:15:00+00:00", next_tick
+    yield "dst-fall-back", "2026-10-24T22:30:00+00:00", deepcopy(base)
+    yield "dst-spring-forward", "2026-03-28T22:30:00+00:00", deepcopy(base)
+
+
+def measure(answer, duration, code, name):
+    plan = answer.get("plan") or []
+    row = {
+        "case": name,
+        "http": code,
+        "status": answer.get("status"),
+        "schema": answer.get("schema_version"),
+        "version": answer.get("emhass_version"),
+        "request_s": round(duration, 3),
+        "steps": len(plan),
+        "errors": answer.get("errors", []),
+    }
+    if not plan:
+        return row
+
+    def series(key):
+        return [r.get(key) for r in plan]
+
+    def energy(values):
+        return sum(values) / 4000
+
+    def starts(values):
+        return [
+            i for i, val in enumerate(values) if val > 0.01 and (i == 0 or values[i - 1] <= 0.01)
+        ]
+
+    grid = series("P_grid")
+    b0, b1 = series("P_batt_0"), series("P_batt_1")
+    heat = series("P_deferrable4")
+    on = [power > 0.01 for power in heat]
+    row.update(
+        solver_status=plan[0]["optim_status"],
+        solver_times=answer.get("stage_times", (answer.get("summary") or {}).get("stage_times")),
+        columns=list(plan[0]),
+        first_timestamp=plan[0].get("timestamp"),
+        last_timestamp=plan[-1].get("timestamp"),
+        cost=round(sum(series("cost_profit")), 6),
+        import_kwh=round(energy([max(val, 0) for val in grid]), 6),
+        export_kwh=round(energy([-min(val, 0) for val in grid]), 6),
+        cross_flow=sum(a * b < -0.0001 for a, b in zip(b0, b1, strict=True)),
+        max_discharge_w=[max(b0), max(b1)],
+        battery_soc_range=[
+            [min(series(f"SOC_opt_{i}")), max(series(f"SOC_opt_{i}"))] for i in range(2)
+        ],
+        heat_starts=starts(heat),
+        heat_on=sum(on),
+        heat_min_w=min((v for v in heat if v > 0.01), default=0),
+        heat_short_starts=[
+            i for i in starts(heat) if i > 0 and (i + 4 > len(heat) or not all(on[i : i + 4]))
+        ],
+        appliances={f"load_{i}": starts(series(f"P_deferrable{i}")) for i in range(4)},
+    )
+    for key in ("P_batt_0", "P_batt_1", "SOC_opt_0", "SOC_opt_1", "P_deferrable4"):
+        row[key] = series(key)
+    for key in plan[0]:
+        if "temperature" in key.lower() or "thermal" in key.lower() or "q_input" in key.lower():
+            row[key] = series(key)
+    return row
+
+
+def main():
+    from tests.test_dry_run import _data_copy, _from_file, _web, _write_params
+
+    from emhass import api_auth, web_server
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--case", action="append", help="Run the named case only (repeatable)")
+    parser.add_argument("--thermal-cap", type=int, default=5000)
+    args = parser.parse_args()
+
+    def configure(params):
+        params["retrieve_hass_conf"]["optimization_time_step"] = 15
+        params["retrieve_hass_conf"]["continual_publish"] = False
+
+    async def request(client, body):
+        start = perf_counter()
+        response = await client.post("/api/v1/dry-run/naive-mpc-optim", json=body, headers=HEADERS)
+        return await response.get_json(), perf_counter() - start, response.status_code
+
+    logging.basicConfig(stream=sys.stderr)
+    with _data_copy() as data:
+        _write_params(data, configure)
+        options = data / "options.json"
+        options.write_text(json.dumps({"emhass_api_token": TOKEN}))
+        api_auth.reset()
+        try:
+            asyncio.run(api_auth.configure(None, options, web_server.app.logger, data_dir=data))
+            for name, now, body in scenarios(args.thermal_cap):
+                if args.case and name not in args.case:
+                    continue
+                try:
+                    with _web(data) as client, _from_file(), time_machine.travel(now, tick=False):
+                        row = measure(*asyncio.run(request(client, body)), name)
+                except (KeyError, TypeError, ValueError) as error:
+                    row = {"case": name, "measurement_error": str(error)}
+                print(json.dumps(row, allow_nan=False), flush=True)
+        finally:
+            api_auth.reset()
+
+
+if __name__ == "__main__":
+    main()
