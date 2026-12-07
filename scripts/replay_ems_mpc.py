@@ -14,6 +14,7 @@ from copy import deepcopy
 from pathlib import Path
 from time import perf_counter
 
+import pytz
 import time_machine
 
 sys.path.insert(0, str(Path.cwd()))
@@ -37,7 +38,6 @@ def payload(n, thermal_cap):
     }
     return {
         "optimization_time_step": 15,
-        "time_zone": "Europe/Amsterdam",
         "prediction_horizon": n,
         "set_use_pv": True,
         "set_use_battery": True,
@@ -214,6 +214,7 @@ def main():
 
     def configure(params):
         params["retrieve_hass_conf"]["optimization_time_step"] = 15
+        params["retrieve_hass_conf"]["time_zone"] = pytz.timezone("Europe/Amsterdam")
         params["retrieve_hass_conf"]["continual_publish"] = False
 
     async def request(client, body):
