@@ -216,6 +216,38 @@ def test_fleet_direction_combines_with_directional_availability_and_soc_floor():
     assert (result["SOC_opt_0"] >= 0.35 - 1e-6).all()
 
 
+def test_fleet_direction_respects_a_time_varying_group_with_a_battery():
+    _, df, pv, load = fleet_direction_scenario(2, True)
+    budget = [1600, 1000, 1400, 1000, 1300, 1000, 1300, 1000]
+    opt = build_optimization(
+        optim_overrides={
+            "set_battery_fleet_exclusive_direction": True,
+            "delta_forecast_daily": pd.Timedelta(hours=4),
+            "number_of_deferrable_loads": 1,
+            "nominal_power_of_deferrable_loads": [1000],
+            "treat_deferrable_load_as_semi_cont": [True],
+            "set_deferrable_load_single_constant": [False],
+            "set_deferrable_startup_penalty": [0],
+            "operating_hours_of_each_deferrable_load": [1],
+            "start_timesteps_of_each_deferrable_load": [0],
+            "end_timesteps_of_each_deferrable_load": [0],
+            "deferrable_load_groups": [{"names": ["deferrable0", "battery0"], "max_power": budget}],
+        },
+        plant_overrides={"number_of_batteries": 2},
+        opt_time_delta=4,
+    )
+    result = opt.perform_naive_mpc_optim(
+        df, pv, load, len(df), soc_init=[0.35, 0.6], soc_final=[0.35, 0.6], def_total_timestep=[2]
+    )
+    assert opt.optim_status == "Optimal"
+    power = result[["P_batt_0", "P_batt_1"]].to_numpy()
+    assert (power[:, 1] < -1600).any()
+    assert not ((power > 0.01).any(axis=1) & (power < -0.01).any(axis=1)).any()
+    draw = result["P_deferrable0"].to_numpy() - np.minimum(power[:, 0], 0)
+    assert (draw <= np.array(budget) + 0.01).all()
+    assert result["P_deferrable0"].sum() == pytest.approx(2000)
+
+
 def test_fleet_direction_conflict_remains_infeasible_in_fallback(caplog):
     # The first-step SoC target forces battery 0 to draw >4 kW. The grid
     # cap and 2 kW load force battery 1 to discharge in that same step.
