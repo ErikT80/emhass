@@ -14,7 +14,6 @@ from copy import deepcopy
 from pathlib import Path
 from time import perf_counter
 
-import pytz
 import time_machine
 
 sys.path.insert(0, str(Path.cwd()))
@@ -128,10 +127,11 @@ def scenarios(thermal_cap):
         ),
     ):
         yield name, DAY, {**deepcopy(base), **changes}
-    near_end = payload(48, thermal_cap)
+    near_end = payload(60, thermal_cap)
     near_end["def_current_state"] = [False] * 5
     near_end["def_current_on_timesteps"] = [0] * 5
-    near_end["def_availability"] = [1, 1, 1, 1, [0] * 46 + [1, 1]]
+    near_end["def_availability"] = [1, 1, 1, 1, [0] * 58 + [1, 1]]
+    near_end["heat_topology"]["storage"][0]["min_temperatures"] = [16.0]
     near_end["load_cost_forecast"][-2:] = [-0.5, -0.5]
     yield "thermal-horizon-end", DAY, near_end
     next_tick = deepcopy(base)
@@ -156,6 +156,9 @@ def measure(answer, duration, code, name):
     }
     if not plan:
         return row
+    row["solver_status"] = plan[0].get("optim_status")
+    if row["solver_status"] not in {"Optimal", "Optimal (Incumbent)", "Optimal (Relaxed)"}:
+        return row
 
     def series(key):
         return [r.get(key) for r in plan]
@@ -173,7 +176,6 @@ def measure(answer, duration, code, name):
     heat = series("P_deferrable4")
     on = [power > 0.01 for power in heat]
     row.update(
-        solver_status=plan[0]["optim_status"],
         solver_times=answer.get("stage_times", (answer.get("summary") or {}).get("stage_times")),
         columns=list(plan[0]),
         first_timestamp=plan[0].get("timestamp"),
@@ -210,11 +212,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", action="append", help="Run the named case only (repeatable)")
     parser.add_argument("--thermal-cap", type=int, default=5000)
+    parser.add_argument("--solver-timeout", type=int, default=20)
     args = parser.parse_args()
 
     def configure(params):
         params["retrieve_hass_conf"]["optimization_time_step"] = 15
-        params["retrieve_hass_conf"]["time_zone"] = pytz.timezone("Europe/Amsterdam")
+        params["retrieve_hass_conf"]["time_zone"] = "Europe/Amsterdam"
         params["retrieve_hass_conf"]["continual_publish"] = False
 
     async def request(client, body):
@@ -233,6 +236,7 @@ def main():
             for name, now, body in scenarios(args.thermal_cap):
                 if args.case and name not in args.case:
                     continue
+                body["lp_solver_timeout"] = args.solver_timeout
                 try:
                     with _web(data) as client, _from_file(), time_machine.travel(now, tick=False):
                         row = measure(*asyncio.run(request(client, body)), name)
