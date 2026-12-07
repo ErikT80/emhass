@@ -194,7 +194,7 @@ def measure(answer, duration, code, name, body):
         heat_short_starts=[
             i for i in starts(heat) if i > 0 and (i + 4 > len(heat) or not all(on[i : i + 4]))
         ],
-        ev_on_steps=starts(series("P_deferrable0")),
+        ev_starts=starts(series("P_deferrable0")),
         sequences={},
     )
     for index in range(1, 4):
@@ -217,18 +217,22 @@ def measure(answer, duration, code, name, body):
                 abs(observed - target) for observed, target in zip(values, expected, strict=True)
             ),
         }
-    row.update(
-        timestamps=series("timestamp"),
-        comfort_max_violation_c=max(
-            max(lo - t, t - hi, 0)
-            for t, lo, hi in zip(
-                series("predicted_temp_heater4"),
-                series("min_temp_heater4"),
-                series("max_temp_heater4"),
-                strict=True,
-            )
-        ),
-    )
+    row["timestamps"] = series("timestamp")
+    excursions = []
+    for temp, lower, upper in zip(
+        series("predicted_temp_heater4"),
+        series("min_temp_heater4"),
+        series("max_temp_heater4"),
+        strict=True,
+    ):
+        if temp is None:
+            continue
+        if lower is not None:
+            excursions.append(lower - temp)
+        if upper is not None:
+            excursions.append(temp - upper)
+    row["comfort_bound_checks"] = len(excursions)
+    row["comfort_max_violation_c"] = max(0, *excursions) if excursions else None
     for key in (
         "P_batt_0",
         "P_batt_1",
