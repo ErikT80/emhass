@@ -335,6 +335,8 @@ The three SOC requests are not equally binding:
 
 These describe the plan. Whether the battery follows it depends on your hardware and automations.
 
+- `set_battery_fleet_exclusive_direction` overrides the configured [battery fleet direction setting](config.md#optimization-configuration-parameters) for one optimization. Pass JSON `true` to forbid charging and discharging in the same timestep across multiple active batteries, or `false` to allow independent directions. Omit the key to use the configuration file value.
+
 ### Requiring an intermediate battery SOC target (naive-mpc-optim)
 
 By default the plan starts at `soc_init` and aims to end at `soc_final` (a soft target), and the optimizer is free to choose the trajectory in between, within the SOC bounds. Sometimes you want to *require* the plan to reach a given charge level **partway through** the horizon — for example, "have the battery charged by the time the cheap window ends, even though it's fine to discharge it afterwards". This is the request in [issue #553](https://github.com/davidusb-geek/emhass/issues/553).
