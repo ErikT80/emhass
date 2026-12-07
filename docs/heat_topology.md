@@ -69,6 +69,7 @@ watts of source input:
 | `type` | `heatpump` (`heat_pump` is accepted as the same type), `gas`, `oil`, `district`, `electric`, or `constant_efficiency`. |
 | `nominal_power` | Maximum source input power in W. |
 | `min_power` | Optional minimum input power in W; default `0`. Must not exceed `nominal_power`. |
+| `minimum_on_timesteps` | Optional non-negative integer minimum ON duration per source-to-storage flow, in optimization timesteps; default `0` (disabled). |
 | `treat_as_semi_cont` | Optional on/off behavior at `nominal_power` (lower where `max_thermal_power` binds, see below); default `true`. |
 | `supply_temperature` | Fixed heat-pump supply temperature in degrees Celsius. |
 | `heating_curve` | Alternative heat-pump supply-temperature curve. |
@@ -91,6 +92,92 @@ Both apply per flow: a source that feeds two storages compiles into one load
 per flow, and each load counts its own starts. A source that switches from one
 storage to the other therefore starts the second flow, and its `max_startups`
 limits each flow separately, not the unit as a whole.
+
+#### Minimum ON duration
+
+`minimum_on_timesteps` uses the existing `def_minimum_on_time` optimizer
+constraint for each load compiled from the source's flows. For example, four
+15-minute timesteps mean 60 minutes. Set a positive `min_power` and
+`treat_as_semi_cont: false` to allow modulation between that minimum and
+`nominal_power` while ON. A positive minimum duration is rejected for a
+continuous source without positive `min_power`, because its ON state would
+not enforce positive output. Semi-continuous sources instead operate at their
+ON level. A zero or omitted minimum duration keeps existing behavior.
+A positive duration requires the CVXPY backend and is subject to the same
+per-load bound and model-size budget as native minimum-on times.
+
+The following complete topology extends any existing deferrable loads:
+
+```yaml
+heat_topology:
+  extend_deferrable_loads: true
+  sources:
+    - id: elga
+      type: heatpump
+      nominal_power: 1200
+      min_power: 440
+      treat_as_semi_cont: false
+      supply_temperature: 30
+      carnot_efficiency: 0.444
+      minimum_on_timesteps: 4
+  storage:
+    - id: living
+      thermal_mass: 26.07
+      loss_coefficient: 0.1543
+      thermal_inertia: 0.5
+      start_temperature: 19
+      min_temperatures: [19]
+      max_temperatures: [21]
+  flows:
+    - from: elga
+      to: living
+```
+
+For MPC, provide the **measured** current state and the number of completed ON
+timesteps at every run. For a running source with two completed steps:
+
+```json
+{
+  "prediction_horizon": 288,
+  "heat_topology": {
+    "sources": [{"id": "elga", "type": "heatpump", "nominal_power": 1200,
+      "min_power": 440, "treat_as_semi_cont": false, "supply_temperature": 30,
+      "carnot_efficiency": 0.444, "max_thermal_power": 5000,
+      "minimum_on_timesteps": 4}],
+    "storage": [{"id": "living", "thermal_mass": 26.07,
+      "loss_coefficient": 0.1543, "start_temperature": 19,
+      "min_temperatures": [19], "max_temperatures": [21]}],
+    "flows": [{"from": "elga", "to": "living"}]
+  },
+  "def_current_state": [true],
+  "def_current_on_timesteps": [2]
+}
+```
+
+In replace mode the arrays follow source-to-storage flow order. In extend mode
+the existing user loads occupy the first N indices and topology flows follow;
+provide actual state and elapsed time for each relevant index. Count completed
+15-minute intervals since the **actual** start, not a planned start; reset the
+count after an actual stop. A planned start need not have happened. Missing
+state is assumed OFF by the existing optimizer and generates a warning; if ON
+is known but elapsed time is missing, a warning is logged and no remainder is
+forced. Neither case guarantees a physical runtime. An integration requiring
+fail-closed operation must reject unsafe or uncertain plans. The external EMS
+integration is responsible for checking sensor freshness and completeness at
+every run: EMHASS cannot establish freshness merely because arrays were
+provided. EMHASS does not provide a strict state-feedback mode here.
+
+With the setting enabled, a new topology-flow start is prohibited unless its
+entire minimum duration fits in the horizon. An already-running flow's
+remainder is limited by the horizon and operating-window end; availability or
+a satisfied target can release it. Comfort limits and `max_thermal_power` can
+prevent a start or make the model infeasible. On MILP failure EMHASS may return
+`Optimal (Relaxed)`: its relaxed on/off variables do not guarantee the minimum
+duration or the electrical minimum, so do not treat that status as a verified
+compressor schedule. Actual device safety protections and controls always
+remain authoritative. A source feeding multiple storages is modeled as one
+load per flow; switching flows can start a new modeled run even if the physical
+compressor stays ON. Unit-wide tracking would require additional modeling.
 
 A heat pump requires `supply_temperature`, a `heating_curve`, or a
 `cooling_curve`. A
