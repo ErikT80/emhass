@@ -9,6 +9,7 @@ permissions:
 
 jobs:
   notify-addon:
+    if: github.repository == 'davidusb-geek/emhass'
     runs-on: ubuntu-latest
     steps:
       - name: Send repository_dispatch to emhass-add-on

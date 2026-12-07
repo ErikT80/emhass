@@ -9,6 +9,7 @@ permissions:
 
 jobs:
   build:
+    if: github.repository == 'davidusb-geek/emhass'
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -39,6 +40,7 @@ jobs:
           path: dist/
 
   osv-scan:
+    if: github.repository == 'davidusb-geek/emhass'
     uses: "google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@32d3cd482bdadfb38b186c0ad1b031902d55d932" # v2.7.1
     needs:
       - build
@@ -52,6 +54,7 @@ jobs:
       actions: read
 
   publish-to-pypi:
+    if: github.repository == 'davidusb-geek/emhass'
     name: >-
       Publish Python 🐍 distribution 📦 to PyPI
     needs:

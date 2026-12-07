@@ -36,25 +36,16 @@ jobs:
           enable-cache: true
       - name: Install EMHASS and test dependencies
         run: uv sync --python 3.12 --reinstall --upgrade --extra test
+      - name: Check Ruff
+        run: |
+          uv run --no-sync ruff check .
+          uv run --no-sync ruff format --check
       - name: Validate OpenAPI metadata
         run: |
           uv run --python 3.12 python scripts/generate_openapi.py
           git diff --exit-code -- src/emhass/static/openapi.json
-      - name: Run EMS fork and state/security regressions
-        run: |
-          uv run --python 3.12 pytest -q \
-            tests/test_thermal_test_release.py \
-            tests/test_heat_topology_configured_loads.py \
-            tests/test_multi_battery_config.py \
-            tests/test_multi_battery_optimization.py \
-            tests/test_multi_inverter_optimization.py \
-            tests/test_optimization.py \
-            tests/test_utils.py \
-            tests/test_runtime_bounds.py \
-            tests/test_data_folder_files.py \
-            tests/test_data_folder_input_only.py \
-            tests/test_browser_guard.py \
-            tests/test_dry_run.py
+      - name: Run the complete test suite
+        run: uv run --no-sync pytest -q -r s
 
   docker:
     name: Build and smoke-test candidate (${{ matrix.arch }})

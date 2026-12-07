@@ -15,6 +15,7 @@ env:
 
 jobs:
   build:
+    if: github.repository == 'davidusb-geek/emhass'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -104,6 +105,7 @@ jobs:
 
   # Google OSV-Scanner (check known vulnerabilities for Python & Debian packages )
   osv-scan:
+    if: github.repository == 'davidusb-geek/emhass'
     needs:
       - build
     strategy:
@@ -129,7 +131,7 @@ jobs:
 
   # Merge platforms into images into a multi-platform image
   merge:
-    if: always()
+    if: always() && github.repository == 'davidusb-geek/emhass'
     runs-on: ubuntu-latest
     permissions:
       packages: write
