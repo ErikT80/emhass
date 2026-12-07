@@ -965,6 +965,35 @@ def compile_heat_topology(topology: dict) -> dict:
             if not isinstance(entry, dict) or entry.get("id") in (None, ""):
                 raise ValueError(f"heat_topology.{kind}[{i}] is missing the required 'id' field")
 
+    for src in sources:
+        value = src.get("minimum_on_timesteps", 0)
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or _bound_fault("def_minimum_on_time", value) is not None
+        ):
+            raise RuntimeParamError(
+                f"heat_topology.sources[{src['id']}].minimum_on_timesteps must be "
+                f"a non-negative integer no greater than {PARAM_BOUNDS['def_minimum_on_time'][2]}"
+            )
+        if value > 0:
+            semi_cont = bool(src.get("treat_as_semi_cont", True))
+            power_field = "nominal_power" if semi_cont else "min_power"
+            try:
+                power = float(src.get(power_field, 0))
+            except (TypeError, ValueError, OverflowError):
+                power = float("nan")
+            if not math.isfinite(power) or power <= 0:
+                if semi_cont:
+                    raise ValueError(
+                        f"heat_topology.sources[{src['id']}].minimum_on_timesteps requires "
+                        "finite nominal_power > 0 when treat_as_semi_cont is true"
+                    )
+                raise ValueError(
+                    f"heat_topology.sources[{src['id']}].minimum_on_timesteps requires "
+                    "finite min_power > 0 when treat_as_semi_cont is false"
+                )
+
     src_by_id = {s["id"]: s for s in sources}
     src_index_by_id = {s["id"]: i for i, s in enumerate(sources)}
     sto_by_id = {s["id"]: s for s in storage}
@@ -1034,6 +1063,7 @@ def compile_heat_topology(topology: dict) -> dict:
     num_loads = len(source_flows)
     nominal_power = []
     min_power = []
+    minimum_on_time = []
     treat_semi_cont = []
     operating_hours = []
     startup_penalty = []
@@ -1058,6 +1088,7 @@ def compile_heat_topology(topology: dict) -> dict:
             )
         nominal_power.append(src_nominal_power)
         min_power.append(src_min_power)
+        minimum_on_time.append(src.get("minimum_on_timesteps", 0))
         treat_semi_cont.append(bool(src.get("treat_as_semi_cont", True)))
         operating_hours.append(int(src.get("operating_hours", 4)))
         # Anti-short-cycle controls (optional, per source). The startup penalty
@@ -1594,6 +1625,8 @@ def compile_heat_topology(topology: dict) -> dict:
         "number_of_deferrable_loads": num_loads,
         "nominal_power_of_deferrable_loads": nominal_power,
         "minimum_power_of_deferrable_loads": min_power,
+        "def_minimum_on_time": minimum_on_time,
+        "heat_topology_minimum_on_loads": [value > 0 for value in minimum_on_time],
         "treat_deferrable_load_as_semi_cont": treat_semi_cont,
         "operating_hours_of_each_deferrable_load": operating_hours,
         "set_deferrable_load_single_constant": [False] * num_loads,
@@ -1673,6 +1706,8 @@ _TOPOLOGY_REPLACED_KEYS = frozenset(
         "deferrable_load_groups",
         "nominal_power_of_deferrable_loads",
         "minimum_power_of_deferrable_loads",
+        "def_minimum_on_time",
+        "heat_topology_minimum_on_loads",
         "treat_deferrable_load_as_semi_cont",
         "cost_forecast_per_deferrable_load",
         "set_deferrable_load_single_constant",
@@ -1780,6 +1815,8 @@ def _extend_optim_conf_with_compiled_topology(
     pad_defaults = {
         "nominal_power_of_deferrable_loads": 0.0,
         "minimum_power_of_deferrable_loads": 0.0,
+        "def_minimum_on_time": 0,
+        "heat_topology_minimum_on_loads": False,
         "treat_deferrable_load_as_semi_cont": True,
         "operating_hours_of_each_deferrable_load": 0,
         "set_deferrable_load_single_constant": False,
@@ -1795,12 +1832,11 @@ def _extend_optim_conf_with_compiled_topology(
         existing = _per_user_load_list(optim_conf.get(key), offset)
         existing += [default] * (offset - len(existing))
         optim_conf[key] = existing[:offset] + list(compiled[key])
-    # Minimum on/off times and MPC operating timesteps are not compiled; keep the
+    # Minimum off times and MPC operating timesteps are not compiled; keep the
     # user's entries for their own loads and give the topology loads none (a
     # longer user array must not leak onto the appended loads).
     n_compiled = len(compiled["def_load_config"])
     for key in (
-        "def_minimum_on_time",
         "def_minimum_off_time",
         "operating_timesteps_of_each_deferrable_load",
     ):
@@ -1821,6 +1857,11 @@ def _extend_optim_conf_with_compiled_topology(
         ("def_current_operating_timesteps", 0),
     ):
         existing = optim_conf.get(key)
+        if key in ("def_current_state", "def_current_on_timesteps") and any(
+            compiled["heat_topology_minimum_on_loads"]
+        ):
+            # Preserve missing state and elapsed values as unknown for diagnosis.
+            continue
         if isinstance(existing, list) and len(existing) == offset:
             optim_conf[key] = list(existing) + [default] * n_compiled
     # def_load_config pads with fresh dicts (no shared instance between slots).
@@ -1885,6 +1926,9 @@ def apply_compiled_topology(
         _extend_optim_conf_with_compiled_topology(optim_conf, compiled, logger)
         return
     for key, val in compiled.items():
+        if key == "def_minimum_on_time" and not any(compiled["heat_topology_minimum_on_loads"]):
+            # Preserve native minimum-on settings for topologies that omit this option.
+            continue
         if key not in optim_conf or optim_conf[key] in (None, [], {}):
             optim_conf[key] = val
         elif key in _TOPOLOGY_REPLACED_KEYS:
@@ -4502,6 +4546,14 @@ async def treat_runtimeparams(
                 # association loop's own null-skipping - a padded config
                 # array should never be reported as a runtime override.
                 was_provided = runtime_value is not None
+
+                if (
+                    def_array_name == "def_minimum_on_time"
+                    and not extend_mode
+                    and any(optim_conf.get("heat_topology_minimum_on_loads", []))
+                ):
+                    # Replacement mode owns the compiled loads, including this array.
+                    continue
 
                 if (
                     was_provided
