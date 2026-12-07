@@ -151,6 +151,12 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "properties": {
+                  "set_battery_fleet_exclusive_direction": {
+                    "type": "boolean",
+                    "description": "Override battery fleet direction exclusivity for this optimization. Omit to use the configured value."
+                  }
+                },
                 "additionalProperties": true
               }
             }
@@ -445,6 +451,12 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "properties": {
+                  "set_battery_fleet_exclusive_direction": {
+                    "type": "boolean",
+                    "description": "Override battery fleet direction exclusivity for this optimization. Omit to use the configured value."
+                  }
+                },
                 "additionalProperties": true
               }
             }
@@ -1762,6 +1774,12 @@
             "title": "Battery identification model maximum age",
             "x-unit": "h",
             "description": "Maximum age in hours before the battery identification estimate is re-fitted from fresh Home Assistant history. If the saved result is older than this value, a new estimate is produced. Set to 0 to force re-fitting on every call. Defaults to 24 hours (1 day). (unit: h)"
+          },
+          "set_battery_fleet_exclusive_direction": {
+            "type": "boolean",
+            "default": false,
+            "title": "Enforce one battery fleet direction per timestep",
+            "description": "When enabled with multiple active batteries, charging and discharging cannot occur in the same timestep. Any battery can remain idle, and the fleet can change direction between timesteps. Defaults to false."
           },
           "set_nocharge_from_grid": {
             "type": "boolean",
