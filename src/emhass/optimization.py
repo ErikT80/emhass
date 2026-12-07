@@ -4843,6 +4843,18 @@ class Optimization:
         D = self.vars["D"]  # Binary: 1=Import, 0=Export (shared - one grid connection)
         p_pv = self.param_pv_forecast
 
+        if self.n_batt > 1 and self.optim_conf.get("set_battery_fleet_exclusive_direction") is True:
+            if self.n_inv > 1 and any(spill is not None for spill in self.vars["p_pv_spill_inv"]):
+                # An idle battery on a spilling inverter needs E[k] = 0 even
+                # if another battery discharges. Gate fleet charging on each
+                # discharge binary without requiring their idle values to agree.
+                fleet_charge = -sum(p_sto_neg)
+                fleet_charge_max = sum(self.param_battery_charge_power_max)
+                for direction in E:
+                    constraints.append(fleet_charge <= fleet_charge_max * (1 - direction))
+            else:
+                constraints.extend(direction == E[0] for direction in E[1:])
+
         batt_conf = self._battery_conf_as_lists()
         cap_list = batt_conf["cap"]
         eff_dis_list = batt_conf["eff_dis"]
@@ -8259,16 +8271,23 @@ class Optimization:
                         self.optim_conf["def_minimum_on_time"][k], k, "def_minimum_on_time"
                     )
                     if min_on_n > 0:
-                        # For every timestep t where p_def_start[k][t] fires (1 = rising
-                        # edge), keep bin2 ON for the next min_on_n steps. Clamped to
-                        # the horizon end so the constraint is never trivially infeasible.
+                        # For every startup keep bin2 ON for min_on_n steps.
+                        # Ordinary loads retain the horizon-truncated rule; topology
+                        # loads with this feature enabled require a complete run.
                         # Self-protecting vs window: if a start can't fit N on-steps
                         # within its operating window, the solver simply won't start the
                         # load -> stays Optimal. (Tested by FEASIBILITY test.)
                         # With a remainder step the run must be made of FULL steps
                         # (bin1): a fractional step is not a whole step of on-time.
                         min_on_bin = p_def_bin1[k] if has_remainder else p_def_bin2[k]
+                        topology_loads = self.optim_conf.get("heat_topology_minimum_on_loads", [])
                         for t in range(n):
+                            if k < len(topology_loads) and topology_loads[k] and t + min_on_n > n:
+                                # Do not start a topology load unless the whole
+                                # minimum run fits in this horizon. Already-on
+                                # loads are handled by the remainder constraint.
+                                constraints.append(p_def_start[k][t] == 0)
+                                continue
                             window_end = min(t + min_on_n, n)
                             constraints.append(
                                 cp.sum(min_on_bin[t:window_end])
@@ -10051,6 +10070,23 @@ class Optimization:
         # Update def_current_on_timesteps so the min-on remainder block (issue #952)
         # has the correct elapsed on-time when it runs in the per-load loop below.
         self._update_def_current_on_timesteps_params(num_deferrable_loads)
+        for k, enabled in enumerate(self.optim_conf.get("heat_topology_minimum_on_loads", [])):
+            if not enabled or k >= num_deferrable_loads:
+                continue
+            states = self.optim_conf.get("def_current_state", [])
+            elapsed = self.optim_conf.get("def_current_on_timesteps", [])
+            if k >= len(states):
+                self.logger.warning(
+                    "Heat topology load %d has minimum ON time but no current state; "
+                    "the optimizer assumes OFF, so its physical runtime is unknown.",
+                    k,
+                )
+            elif self.param_def_current_state[k].value > 0.5 and k >= len(elapsed):
+                self.logger.warning(
+                    "Heat topology load %d is ON but def_current_on_timesteps is missing; "
+                    "the remaining minimum ON time cannot be enforced.",
+                    k,
+                )
         # Update def_current_off_timesteps so the min-off remainder block (#952 follow-on)
         # has the correct elapsed off-time when it runs in the per-load loop below.
         self._update_def_current_off_timesteps_params(num_deferrable_loads)
@@ -10965,6 +11001,12 @@ class Optimization:
                         relaxed_ok = True
                     if relaxed_ok:
                         self.logger.info("Relaxed optimization successful!")
+                        if any(self.optim_conf.get("heat_topology_minimum_on_loads", [])):
+                            self.logger.warning(
+                                "Relaxed optimization does not guarantee heat topology "
+                                "minimum ON durations or minimum power; do not treat "
+                                "this result as a verified compressor schedule."
+                            )
                         # Mark status so user knows it was relaxed
                         prob_relaxed._status = "Optimal (Relaxed)"
                     else:
