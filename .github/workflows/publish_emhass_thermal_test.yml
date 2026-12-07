@@ -2,6 +2,7 @@ name: Validate EMHASS 0.20.0 EMS candidate
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     branches:
       - validation/emhass-v0.20.0-base
   push:
