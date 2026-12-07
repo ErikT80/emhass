@@ -2,7 +2,7 @@
 
 ## Status
 
-Releasecandidate voor review in [PR #1](https://github.com/ErikT80/emhass/pull/1). Upstream is tag `v0.20.0`, commit `02717ec4685ab1c30067c44b8ee7de73dc6c7e75`. De productiebaseline is tag `v0.18.10-ems1`, commit `f0df3b9ea9d178b1ccd727fc0d055a1bbc89a781`. De kandidaat meldt `0.20.0+ems1` in Python en in de bestaande API-versievelden. De beoogde add-on- en imagetag is `v0.20.0-ems1`. De lokaal gebouwde wheel bevat `Version: 0.20.0+ems1`.
+Releasecandidate voor review in [PR #1](https://github.com/ErikT80/emhass/pull/1). De kwalificatie voor publicatie blijft open vanwege de suite-uitkomst, de lokale Docker-blokkades en de aparte EMS-versiepoort. Upstream is tag `v0.20.0`, commit `02717ec4685ab1c30067c44b8ee7de73dc6c7e75`. De productiebaseline is tag `v0.18.10-ems1`, commit `f0df3b9ea9d178b1ccd727fc0d055a1bbc89a781`. De kandidaat meldt `0.20.0+ems1` in Python en in de bestaande API-versievelden. De beoogde add-on- en imagetag is `v0.20.0-ems1`. De lokaal gebouwde wheel bevat `Version: 0.20.0+ems1`.
 
 ## Git-inventaris en branchstrategie
 
@@ -73,6 +73,8 @@ uv run --no-sync pytest -q tests/test_heat_topology_configured_loads.py \
 | Kandidaat-release, private state en OpenAPI | 30 | 0 | 0 | Inclusief enabled, disabled en relaxed MPC. |
 | Kandidaat-compiler, runtimegrenzen, release en OpenAPI op finale broncode | 655 | 0 | 0 | CPython 3.13.5, 1.712 subtests geslaagd. |
 | Kandidaat-DST deel van de volledige suite | 7.626 | 0 | 42 | Daarnaast 70 verwachte xfails. |
+| Overige tests in de volledige kandidaatsuite | 5.489 | 4 | 5 | Daarnaast 20 verwachte xfails. Twee van de vier failures zijn subtests van één proxytest. |
+| Volledige kandidaatsuite, beide delen | **13.115** | **4** | **47** | Plus **90** verwachte xfails. |
 | Kandidaat-runtime, browser, API en private opslag onder Python 3.12 | 1543 | 1 | 1 | Windows-junctiontest overgeslagen op Linux. |
 | Vroege schone 0.20-baseline onder Python 3.12 | 2278 | 0 | 0 | 70 verwachte xfails. De volledige run is afgebroken om de kandidaat te prioriteren. |
 | Vroege oude productie onder Python 3.12 | 2331 | 0 | 0 | 70 verwachte xfails. De volledige run is afgebroken om de kandidaat te prioriteren. |
@@ -81,10 +83,19 @@ De gefaalde securitytest is `TestDatabaseFlagReaders::test_only_a_regular_file_o
 
 De overshoottest `tests/test_optimization.py::TestOptimization::test_overshoot_gate_follows_the_source_lag` faalde op dezelfde manier op kandidaat en officiële 0.20.0 onder Python 3.13.5. De solver bereikt vóór de ingestelde limiet een geldig incumbent met een gemelde MIP-gap. De test eist `Optimal` en ziet `Optimal (Incumbent)`. De solverstatus en assertion blijven intact.
 
-De afzonderlijke suite `tests/test_ha_reply_bounds.py` slaagde op beide checkouts met 164 tests en 132 subtests.
+De overlaptest `tests/test_ha_reply_bounds.py::TestHistoryRequestsAndPublishOrder::test_an_overlapping_publish_does_not_end_the_other_one` telde tijdens de lange run één POST anders dan de testfixture verwachtte onder de korte timinglimiet. Dezelfde test slaagde in de gerichte herhaling op beide checkouts. De afzonderlijke suite `tests/test_ha_reply_bounds.py` slaagde daar ook met 164 tests en 132 subtests.
+
+De HTTP- en HTTPS-subtests van `tests/test_retrieve_hass.py::TestDatabaseReadLimits::test_a_read_through_a_trickling_proxy_is_cut_at_the_deadline` faalden identiek op beide checkouts. De Cloud-shell zet zowel lowercase als uppercase proxyvariabelen. De test zet alleen uppercase naar zijn eigen loopbackfixture. Beide varianten slagen als de lowercase variabelen uitsluitend voor die lokale, zelfvoorzienende test worden weggelaten:
+
+```bash
+env -u http_proxy -u https_proxy uv run --no-sync pytest -q \
+  tests/test_retrieve_hass.py::TestDatabaseReadLimits::test_a_read_through_a_trickling_proxy_is_cut_at_the_deadline
+```
+
+De vier failures blijven meetellen in de volledige run. De volledige run begon voor de laatste aanscherping van de controle op bronvermogen. De gerichte suite van 655 tests en de afzonderlijke thermische suites zijn op de definitieve compilerbron uitgevoerd.
 
 
-De volledige kandidaatsuite wordt zonder filter op 0.20.0 gerund in twee complementaire delen. De twee contexten hebben eigen pytest-mappen en XML-rapporten.
+De volledige kandidaatsuite draaide op CPython 3.13.5 in twee complementaire delen. De twee contexten hebben eigen pytest-mappen en XML-rapporten.
 
 ```bash
 mkdir -p /tmp/emhass-qualification
