@@ -3455,6 +3455,7 @@ class TestUtils(unittest.IsolatedAsyncioTestCase):
                 ),
             ):
                 utils.compile_heat_topology(topo)
+        source["min_power"] = 0
         source["nominal_power"] = 0
         source["minimum_on_timesteps"] = 0
         self.assertEqual(utils.compile_heat_topology(topo)["def_minimum_on_time"], [0, 0])
