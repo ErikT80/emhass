@@ -9,12 +9,14 @@ import argparse
 import asyncio
 import json
 import logging
+import subprocess
 import sys
 from copy import deepcopy
 from pathlib import Path
 from time import perf_counter
 
 import time_machine
+import yaml
 
 sys.path.insert(0, str(Path.cwd()))
 
@@ -23,17 +25,40 @@ HEADERS = {"Authorization": f"Bearer {TOKEN}"}
 DAY = "2026-11-17T06:00:00+00:00"
 
 
-def payload(n, thermal_cap):
+def ems_config(repo, revision, path):
+    return yaml.safe_load(
+        subprocess.check_output(["git", "-C", str(repo), "show", f"{revision}:{path}"])
+    )
+
+
+def payload(n, thermal_cap, electrical_cap, production_model=None):
     source = {
         "id": "elga",
         "type": "heatpump",
-        "nominal_power": 1200,
+        "nominal_power": electrical_cap,
         "min_power": 440,
         "treat_as_semi_cont": False,
         "supply_temperature": 30,
         "carnot_efficiency": 0.444,
         "max_thermal_power": thermal_cap,
         "minimum_on_timesteps": 4,
+    }
+    storage = {
+        "id": "living",
+        "thermal_mass": 26.07,
+        "loss_coefficient": 0.1543,
+        "thermal_inertia": 0.5,
+    }
+    flow = {"from": "elga", "to": "living"}
+    if production_model:
+        source = production_model["source"]
+        storage = production_model["storage"]
+        flow = production_model["flow"]
+    storage = {
+        **storage,
+        "start_temperature": 20.2,
+        "min_temperatures": [19.3] * n,
+        "max_temperatures": [21.0] * n,
     }
     return {
         "optimization_time_step": 15,
@@ -55,26 +80,17 @@ def payload(n, thermal_cap):
         "heat_topology": {
             "extend_deferrable_loads": True,
             "sources": [source],
-            "storage": [
-                {
-                    "id": "house",
-                    "thermal_mass": 26.07,
-                    "loss_coefficient": 0.1543,
-                    "thermal_inertia": 0.5,
-                    "start_temperature": 20.2,
-                    "min_temperatures": [19.3] * n,
-                    "max_temperatures": [21.0] * n,
-                }
-            ],
-            "flows": [{"from": "elga", "to": "house"}],
+            "storage": [storage],
+            "flows": [flow],
         },
         "number_of_deferrable_loads": 4,
         "nominal_power_of_deferrable_loads": [
-            3200,
+            3680,
             [300, 1800, 0, 200, 500],
             [400, 1800, 0, 950],
             [1050, 950, 0, 700],
         ],
+        "minimum_power_of_deferrable_loads": [1380, 0, 0, 0],
         "operating_timesteps_of_each_deferrable_load": [8, 5, 4, 4],
         "start_timesteps_of_each_deferrable_load": [0, 0, 7, 0],
         "end_timesteps_of_each_deferrable_load": [34, 45, 50, 56],
@@ -96,10 +112,10 @@ def payload(n, thermal_cap):
     }
 
 
-def scenarios(thermal_cap):
-    base = payload(288, thermal_cap)
+def scenarios(thermal_cap, electrical_cap, production_model):
+    base = payload(288, thermal_cap, electrical_cap, production_model)
     yield "normal-288", DAY, base
-    yield "extended-480", DAY, payload(480, thermal_cap)
+    yield "extended-480", DAY, payload(480, thermal_cap, electrical_cap, production_model)
     for name, changes in (
         ("nearly-empty", {"soc_init": [0.055, 0.075], "soc_final": [0.055, 0.075]}),
         ("nearly-full", {"soc_init": [0.975, 0.995], "soc_final": [0.975, 0.995]}),
@@ -127,7 +143,7 @@ def scenarios(thermal_cap):
         ),
     ):
         yield name, DAY, {**deepcopy(base), **changes}
-    near_end = payload(60, thermal_cap)
+    near_end = payload(60, thermal_cap, electrical_cap, production_model)
     near_end["def_current_state"] = [False] * 5
     near_end["def_current_on_timesteps"] = [0] * 5
     near_end["def_availability"] = [1, 1, 1, 1, [0] * 58 + [1, 1]]
@@ -136,6 +152,12 @@ def scenarios(thermal_cap):
     ]
     near_end["load_cost_forecast"][-2:] = [-0.5, -0.5]
     yield "thermal-horizon-end", DAY, near_end
+    # Production pre-2027 saldering, positive wholesale of €0.10/kWh.
+    # Daylight export includes the 10% bonus on wholesale + €0.02 fee.
+    premium = payload(60, thermal_cap, electrical_cap, production_model)
+    premium["load_cost_forecast"] = [0.25185] * 60
+    premium["prod_price_forecast"] = [0.25185] * 12 + [0.26385] * 32 + [0.25185] * 16
+    yield "saldering-daylight-premium", DAY, premium
     next_tick = deepcopy(base)
     next_tick["def_current_on_timesteps"][-1] = 3
     next_tick["soc_init"] = [0.36, 0.71]
@@ -174,6 +196,20 @@ def measure(answer, duration, code, name, body):
         ]
 
     grid = series("P_grid")
+    imported, exported = series("P_grid_pos"), series("P_grid_neg")
+    row["simultaneous_grid_intervals"] = sum(
+        imp > 0.01 and exp < -0.01 for imp, exp in zip(imported, exported, strict=True)
+    )
+    row["grid_balance_error_w"] = max(
+        abs(net - imp - exp) for net, imp, exp in zip(grid, imported, exported, strict=True)
+    )
+    row["grid_import_intervals"] = sum(imp > 0.01 for imp in imported)
+    row["grid_export_intervals"] = sum(exp < -0.01 for exp in exported)
+    row["export_premium_intervals"] = sum(
+        exp > imp
+        for imp, exp in zip(body["load_cost_forecast"], body["prod_price_forecast"], strict=True)
+    )
+    row["heat_peak_w"] = max(series("P_deferrable4"))
     b0, b1 = series("P_batt_0"), series("P_batt_1")
     heat = series("P_deferrable4")
     on = [power > 0.01 for power in heat]
@@ -256,10 +292,19 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", action="append", help="Run the named case only (repeatable)")
-    parser.add_argument("--thermal-cap", type=int, default=5000)
+    parser.add_argument("--thermal-cap", type=int, default=6800)
+    parser.add_argument("--electrical-cap", type=int, default=1130)
+    parser.add_argument("--ems-repo", type=Path)
+    parser.add_argument("--ems-ref", default="origin/main")
     parser.add_argument("--solver-timeout", type=int, default=20)
     parser.add_argument("--disable-extensions", action="store_true")
     args = parser.parse_args()
+    production_model = None
+    if args.ems_repo:
+        thermal = ems_config(
+            args.ems_repo, args.ems_ref, ".homeassistant/scripts/ems_thermal_configuration.yaml"
+        )["sequence"][0]["variables"]["thermal_config"]
+        production_model = thermal["model"]
 
     def configure(params):
         params["retrieve_hass_conf"]["optimization_time_step"] = 15
@@ -279,7 +324,9 @@ def main():
         api_auth.reset()
         try:
             asyncio.run(api_auth.configure(None, options, web_server.app.logger, data_dir=data))
-            for name, now, body in scenarios(args.thermal_cap):
+            for name, now, body in scenarios(
+                args.thermal_cap, args.electrical_cap, production_model
+            ):
                 if args.case and name not in args.case:
                     continue
                 body["lp_solver_timeout"] = args.solver_timeout

@@ -163,12 +163,16 @@ def main():
                 "nominal_power_of_deferrable_loads": [100, 150],
                 "operating_hours_of_each_deferrable_load": [0.25, 0.25],
                 "load_power_forecast": [400] * n,
-                "load_cost_forecast": [0.20] * n,
-                "prod_price_forecast": [0.06] * n,
+                # Pre-2027 Dutch daylight net metering at €0.10/kWh wholesale.
+                "load_cost_forecast": [0.25185] * n,
+                "prod_price_forecast": [0.26385] * n,
             }
             code, dry = call("/api/v1/dry-run/naive-mpc-optim", body=body)
             assert code == 200 and dry["schema_version"] == "1.1", (code, dry)
             assert len(dry["plan"]) == n and dry["plan"][0]["optim_status"] == "Optimal", dry
+            assert all(
+                row["P_grid_pos"] > 0 and abs(row["P_grid_neg"]) < 0.01 for row in dry["plan"]
+            )
             assert call("/api/v1/last-run")[1]["status"] == "no-run"
             received = call("/action/naive-mpc-optim", body=body)
             assert received[0] == 201 or received[0] == 200, str(received)[:300]
