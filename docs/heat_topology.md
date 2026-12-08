@@ -103,6 +103,8 @@ constraint for each load compiled from the source's flows. For example, four
 continuous source without positive `min_power`, because its ON state would
 not enforce positive output. Semi-continuous sources instead operate at their
 ON level. A zero or omitted minimum duration keeps existing behavior.
+A positive duration requires the CVXPY backend and is subject to the same
+per-load bound and model-size budget as native minimum-on times.
 
 The following complete topology extends any existing deferrable loads:
 

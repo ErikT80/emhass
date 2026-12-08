@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import pickle
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import numpy as np
@@ -232,6 +233,191 @@ def test_hourly_step_is_the_step_mean_not_the_step_start_sample(zone):
     assert got.sum() == pytest.approx(sampled.sum(), rel=0.03)
 
 
+@pytest.mark.parametrize(
+    ("run_at", "publish_at", "action"),
+    [
+        pytest.param(
+            "2026-10-10T18:20Z",
+            ("2026-10-11T05:02Z", "2026-10-11T16:02Z"),
+            "dayahead-optim",
+            id="oct-11-before-dst-same-publish-mode",
+        ),
+        pytest.param(
+            "2026-10-25T19:20Z",
+            ("2026-10-26T06:02Z", "2026-10-26T15:02Z"),
+            "dayahead-optim",
+            id="oct-26-after-dst-same-publish-mode",
+        ),
+        pytest.param(
+            "2026-10-24T22:05Z",
+            ("2026-10-25T00:02Z", "2026-10-25T01:02Z", "2026-10-25T15:02Z"),
+            "dayahead-optim",
+            id="both-occurrences-of-fallback-hour",
+        ),
+        pytest.param(
+            "2026-10-29T06:02Z",
+            ("2026-10-29T07:00Z", "2026-10-29T07:02Z"),
+            "naive-mpc-optim",
+            id="hourly-mpc-next-hour-uses-second-step",
+        ),
+    ],
+)
+def test_issue1287_hourly_pv_keeps_utc_instant_through_saved_plan_and_publish(
+    run_at, publish_at, action
+):
+    """Exercise Open-Meteo -> PV -> saved MPC CSV -> publish-data at the reported instants.
+
+    Freeze the clock at the original before/after DST dates, seed 15-minute
+    irradiance for the reported Copenhagen coordinates, run the real day-ahead
+    or hourly-MPC action (matching the report), then publish at a separately
+    frozen clock. Both CSV and continual-publish JSON paths must preserve UTC.
+    Each selected PV scalar must be the correctly time-labelled pvlib step
+    mean, not the adjacent hour. The fallback hour is tested on both offsets.
+
+    This covers the reported hourly publish-data path. It does not simulate
+    Home Assistant Recorder statistics or prove weather accuracy at the site.
+    """
+    at = pd.Timestamp(run_at)
+    env = Env(
+        "Europe/Copenhagen",
+        60,
+        "nearest",
+        weather_forecast_method="open-meteo",
+        set_use_pv=True,
+    )
+    try:
+        env.params["retrieve_hass_conf"]["Latitude"] = LAT
+        env.params["retrieve_hass_conf"]["Longitude"] = LON
+        env.params["retrieve_hass_conf"]["continual_publish"] = True
+        _seed(env, at)
+        if action == "naive-mpc-optim":
+            # Only the hourly MPC action reads live PV/load history. Seed its
+            # normal offline pickle, not an unavailable Home Assistant server.
+            rc = env.params["retrieve_hass_conf"]
+            names = [
+                rc["sensor_power_load_no_var_loads"],
+                rc["sensor_power_photovoltaics"],
+                rc["sensor_power_photovoltaics_forecast"],
+            ]
+            history_index = pd.date_range(at - pd.Timedelta(days=2), at, freq="h", tz="UTC")
+            history = pd.DataFrame(
+                {names[0]: 1000.0, names[1]: 200.0, names[2]: 200.0},
+                index=history_index,
+            )
+            days = pd.date_range(
+                at.normalize() - pd.Timedelta(days=2), periods=3, freq="D", tz="UTC"
+            )
+            with (env.data_path / "test_df_final.pkl").open("wb") as out:
+                pickle.dump((history, days, names, {}), out)
+        runtime = list_runtimeparams(60, 24)
+        del runtime["pv_power_forecast"]
+        idd, err = env.set_input(
+            at, runtime, action, get_data_from_file=(action == "naive-mpc-optim")
+        )
+        assert err is None, err
+        if action == "naive-mpc-optim":
+            plan = env.naive_mpc(idd, at)
+        else:
+            with time_machine.travel(at.to_pydatetime(), tick=False):
+                plan = run_async(
+                    cl.dayahead_forecast_optim(idd, LOG, save_data_to_file=False, debug=False)
+                )
+        assert plan is not None
+        assert "P_PV" in plan
+        assert "P_Load" in plan
+
+        # Independent time-labelled PV series from the Open-Meteo -> pvlib
+        # pipeline, computed without the optimisation solver or publish path.
+        _, truth, _ = _run("Europe/Copenhagen", 60, "nearest", at)
+        start_instants = pd.DatetimeIndex(plan.index).tz_convert("UTC")
+        assert start_instants.is_unique
+        assert start_instants[0] == at.round("h")
+        if action == "naive-mpc-optim":
+            expected_grid = pd.date_range(at.round("h"), periods=24, freq="h").as_unit("ns")
+            pd.testing.assert_index_equal(start_instants, expected_grid, check_names=False)
+        # Only naive-MPC blends feedback into its first forecast slot. For
+        # day-ahead check every slot, including the first.
+        skip = int(action == "naive-mpc-optim")
+        np.testing.assert_allclose(
+            plan["P_PV"].to_numpy(float)[skip:],
+            _step_average(truth, start_instants, 60)[skip:],
+            atol=0.5,
+            rtol=0,
+        )
+        # The reporter's original day-ahead setup used continual_publish,
+        # which reads saved entity JSON instead of the CSV read by publish-data.
+        # The optimization action must save the entities itself. A manual
+        # save here would mask a broken continual_publish handoff.
+        entity_path = env.data_path / "entities"
+        entity_name = "sensor.p_pv_forecast.json"
+        assert (entity_path / entity_name).is_file()
+
+        # The two repeated 02:00 hours are dark in Copenhagen: a value-only
+        # one-hour swap would leave both physical PV readings at zero. Keep the
+        # independent PV checks above and distinguish the saved JSON slots with
+        # nonzero synthetic markers, without altering the physical PV model.
+        fold_markers = {}
+        if run_at == "2026-10-24T22:05Z":
+            fold_markers = {
+                pd.Timestamp("2026-10-25T00:00Z"): 123.0,
+                pd.Timestamp("2026-10-25T01:00Z"): 789.0,
+            }
+            saved_file = entity_path / entity_name
+            saved = orjson.loads(saved_file.read_bytes())
+            matched = set()
+            for key in saved:
+                stamp = pd.Timestamp(key).tz_convert("UTC")
+                if stamp in fold_markers:
+                    saved[key] = fold_markers[stamp]
+                    matched.add(stamp)
+            assert matched == set(fold_markers), "both UTC fallback hours must be saved"
+            saved_file.write_bytes(orjson.dumps(saved))
+
+        for instant in publish_at:
+            when = pd.Timestamp(instant)
+            expected = when.round("h")
+            with_publish, err = env.publish(when)
+            assert err is None, err
+            published = pd.Timestamp(with_publish.index[0]).tz_convert("UTC")
+            assert published == expected, (
+                f"{when.tz_convert('Europe/Copenhagen')} selected {published}, "
+                f"not the expected UTC instant {expected}"
+            )
+            # Compare published scalar to an independent, native-15-minute
+            # step mean at the UTC instant it is supposed to represent.
+            step_mean = _step_average(truth, pd.DatetimeIndex([expected]), 60)[0]
+            assert with_publish.iloc[0]["P_PV"] == pytest.approx(step_mean, abs=0.5)
+
+            # Exercise production post_data including its state selection and
+            # serialization. Only its HTTP session is simulated; no HA is contacted.
+            rh = idd["rh"]
+            with (
+                patch.object(rh, "get_data_from_file", False),
+                patch.object(rh, "_get_session", new_callable=AsyncMock) as get_session,
+            ):
+                session = MagicMock()
+                response = MagicMock(ok=True, status=200)
+                response.read = AsyncMock(return_value=b"{}")
+                session.post.return_value.__aenter__.return_value = response
+                get_session.return_value = session
+                with time_machine.travel(when.to_pydatetime(), tick=False):
+                    run_async(
+                        cl.publish_json(entity_name, idd, entity_path, LOG, "continual_publish")
+                    )
+                get_session.assert_awaited_once()
+                session.post.assert_called_once()
+                payload = orjson.loads(session.post.call_args.kwargs["data"])
+                posted_w = round(float(with_publish.iloc[0]["P_PV"]), 2)
+                posted_w = fold_markers.get(expected, posted_w)
+                assert float(payload["state"]) == pytest.approx(posted_w, abs=0.01)
+                assert payload["attributes"]["unit_of_measurement"] == "W"
+                first_forecast = payload["attributes"]["forecasts"][0]
+                assert pd.Timestamp(first_forecast["date"]).tz_convert("UTC") == expected
+                assert float(first_forecast["p_pv_forecast"]) == pytest.approx(posted_w, abs=0.01)
+    finally:
+        env.close()
+
+
 def test_pv_plants_of_a_step_average_add_up_to_the_aggregate():
     utc = pd.Timestamp("2026-10-25T23:05Z")
     env = Env(
@@ -260,9 +446,11 @@ def test_pv_plants_of_a_step_average_add_up_to_the_aggregate():
         df_weather = idd["df_weather"]
         total = fcst.get_power_from_weather(df_weather)
         raw = fcst.pv_plant_raw
-        assert raw is not None and raw.shape[1] == 2
+        assert raw is not None
+        assert raw.shape[1] == 2
         assert np.allclose(raw.sum(axis=1).to_numpy(), total.to_numpy(), atol=1.0)
-        assert raw.index.equals(total.index) and len(total) == len(df_weather)
+        assert raw.index.equals(total.index)
+        assert len(total) == len(df_weather)
     finally:
         env.close()
 
@@ -606,7 +794,8 @@ def test_native_weather_that_does_not_fit_the_frame_is_rejected_and_logged(fcst,
     finally:
         fcst.logger.removeHandler(handler)
         fcst.logger.setLevel(old_level)
-    assert len(calls) == 1 and calls[0] is frame, "the native weather was used"
+    assert len(calls) == 1, "the native weather was used"
+    assert calls[0] is frame, "the native weather was used"
     np.testing.assert_allclose(got.to_numpy(), np.arange(len(frame), dtype=float))
     assert any(REJECTED_LOG in m for m in handler.messages)
 
@@ -618,7 +807,8 @@ def test_native_weather_on_a_timezone_naive_frame_falls_back_to_the_step_start(f
     frame = _frame(3)
     frame.index = frame.index.tz_convert("UTC").tz_localize(None)
     got = fcst._pv_power_from_weather_frame(frame)
-    assert len(calls) == 1 and calls[0] is frame
+    assert len(calls) == 1
+    assert calls[0] is frame
     assert got.to_numpy().tolist() == [0.0, 1.0, 2.0]
 
 
@@ -718,7 +908,8 @@ def test_only_the_missing_final_endpoint_is_held(fcst, monkeypatch):
     """The documented policy: data that stops at the last step start holds its last weather at the
     one missing right-hand endpoint."""
     got = _build_native(fcst, monkeypatch, _raw_15min(9, drop=(8,)))
-    assert got is not None and len(got["time"]) == 9
+    assert got is not None
+    assert len(got["time"]) == 9
     assert got["ghi"][8] == got["ghi"][7]
 
 
@@ -726,7 +917,8 @@ def test_data_stopping_at_the_last_step_start_still_builds_and_a_hole_inside_it_
     fcst, monkeypatch
 ):
     held = _build_native(fcst, monkeypatch, _raw_15min(9, drop=(5, 6, 7, 8)))
-    assert held is not None and held["ghi"][5:] == [held["ghi"][4]] * 4
+    assert held is not None
+    assert held["ghi"][5:] == [held["ghi"][4]] * 4
     assert _build_native(fcst, monkeypatch, _raw_15min(9, drop=(6,))) is None
 
 
@@ -833,7 +1025,8 @@ def test_malformed_native_weather_metadata_falls_back_to_the_step_start(fcst, mo
     frame = _frame(2)
     damage(frame.attrs["pv_native_weather"])
     got = fcst._pv_power_from_weather_frame(frame)
-    assert len(calls) == 1 and calls[0] is frame, "the damaged native weather was used"
+    assert len(calls) == 1, "the damaged native weather was used"
+    assert calls[0] is frame, "the damaged native weather was used"
     np.testing.assert_allclose(got.to_numpy(), [0.0, 1.0])
 
 
@@ -846,8 +1039,9 @@ def test_a_programming_error_in_the_pv_model_is_not_taken_for_malformed_metadata
         raise RuntimeError("pvlib exploded")
 
     monkeypatch.setattr(fcst, "_calculate_pvlib_power", broken)
+    weather = _frame(2)
     with pytest.raises(RuntimeError, match="pvlib exploded"):
-        fcst._pv_power_from_weather_frame(_frame(2))
+        fcst._pv_power_from_weather_frame(weather)
 
 
 def _elevation(fcst, starts) -> np.ndarray:

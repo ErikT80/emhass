@@ -1,20 +1,14 @@
-# EMHASS Thermal Test
+# EMHASS Thermal Test — 0.20.0 candidate
 
-`v0.18.10-ems1` combines upstream EMHASS 0.18.10 with heat-topology minimum on-time and optional battery fleet direction exclusivity. The existing `emhass-thermal-test` app uses `ghcr.io/erikt80/emhass:v0.18.10-ems1`, maps the API to host port **5001**, and keeps its own `/config` and `/data` mounts. Ingress uses the separate internal port **8099** for EMHASS 0.18.10 authentication.
+`v0.20.0-ems1` ports the two EMS optimizer extensions to upstream EMHASS 0.20.0. The installed production add-on is not upgraded by this validation branch. Do not select this branch in Supervisor or deploy it until both the fork and EMS compatibility/replay tests have passed and a release image has been explicitly published.
 
-## Update the installed app
+## Upgrade and rollback prerequisites
 
-1. Refresh the Home Assistant app store under **Settings → Apps → Install app**. The existing custom repository is `https://github.com/ErikT80/emhass#release/thermal-min-on-v0.18.9`. Keep that repository and the installed **EMHASS Thermal Test** app.
-2. Open the installed app and choose **Update** to `v0.18.10-ems1`. Both Linux architectures are built by the [test image workflow](https://github.com/ErikT80/emhass/actions/workflows/publish_emhass_thermal_test.yml). Supervisor pulls from the public GHCR package. The previous tag `v0.18.9-thermal1` remains available for rollback.
-3. On the app's **Configuration** tab, set `emhass_api_token` to a separate random token of at least 16 characters. For example, generate one with `openssl rand -hex 32`. Save and restart or start the test app. This token authenticates calls **to EMHASS**. The existing `long_lived_token` option is for calls **to Home Assistant**.
-4. If you leave `emhass_api_token` blank, the test app generates a token and keeps it in `/data/emhass_api_token`. A Home Assistant administrator can view it via the **API token** key icon in the test app's ingress panel. See the [API authentication guide](../docs/api_authentication.md).
-
-For calls to port 5001, send `Authorization: Bearer <test-token>`. This request reads the effective configuration.
-
-```bash
-curl -fsS -H "Authorization: Bearer $EMHASS_TEST_TOKEN" \
-  "http://$HA_HOST:5001/get-config"
-```
+- Preserve the existing add-on slug, port 5001, ingress port 8099 and bearer-token configuration. Back up the entire existing add-on configuration and private data, not just the image tag. Retain `v0.18.10-ems1` and its data for rollback.
+- Confirm the effective saved `continual_publish` is false before starting the candidate; AppDaemon remains the sole operational writer. Runtime false is not sufficient to stop a saved-config background publisher.
+- Keep `/data` persistent and private. Upstream 0.20.0 replaces `params.pkl` and `injection_dict.pkl` with private JSON and signs generated model files. If the configured `data_path` is different from `/data`, it is now input-only for CSV files. Refit native ML models if used; preserve `data_signing.key` across restarts. Roll back by restoring the pre-upgrade data backup with the previous image.
+- Optional `emhass_allowed_hosts` and `emhass_frame_ancestors` configure upstream browser guards for specific trusted names/origins. Do not disable auth or use wildcard exceptions. Local IP bearer calls and Supervisor ingress must pass the smoke tests.
+- Use the existing authenticated API but keep the test instance isolated from production HA publication and devices.
 
 ## Enable the features on the test app
 
@@ -70,6 +64,4 @@ rest_command:
 emhass_thermal_test_bearer: "Bearer REPLACE_WITH_TEST_TOKEN"
 ```
 
-Call `rest_command.emhass_thermal_test_dry_run` with the MPC payload as its `runtime` data. The test app's persistent setting requires no change to `ErikT80/ems-appdaemon`. To opt in per request, add the YAML key `set_battery_fleet_exclusive_direction: true` immediately after `number_of_batteries: 2` in `response` under step 17 of `.homeassistant/scripts/emhass_runtime_parameters.yaml` in a test copy, or add the key to a copy of the returned mapping before the test REST command. The EMS thermal configuration already supplies `minimum_on_timesteps: 4` and step 17h supplies the measured current state and elapsed intervals.
-
-If using AppDaemon's optional native shadow HTTP client against port 5001, pass the test token from a secret into `NativeDryRunClient` and add `Authorization: Bearer <test-token>` to the request headers in `assets/thermal/thermal_shadow_client.py`. Do the same for `WeatherCacheRefreshClient` if you explicitly use the test app's weather-cache refresh. Keep production REST commands and dispatch settings on their existing endpoints.
+Call `rest_command.emhass_thermal_test_dry_run` with the MPC payload as its `runtime` data. For the current AppDaemon native writer, use an isolated replay payload. The separate EMS compatibility PR must qualify the candidate build before authorizing any dispatch. The existing active production settings are not changed by this PR.

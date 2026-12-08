@@ -2,7 +2,9 @@
 
 import argparse
 import asyncio
+import contextlib
 import copy
+import io
 import json
 import logging
 import os
@@ -10,20 +12,20 @@ import pathlib
 import pickle
 import threading
 import time as _time
-import uuid
+import traceback
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import version
 
-import aiofiles
 import numpy as np
 import orjson
 import pandas as pd
 
-from emhass import last_run, plan_store, utils
+from emhass import battery_identification, last_run, plan_store, state_files, utils
 from emhass.atomic_file import atomic_write
 from emhass.battery_identification import SCHEMA_VERSION as _BATTERY_ID_SCHEMA_VERSION_V1
-from emhass.battery_identification import BatteryIdentification
+from emhass.battery_identification import BatteryIdentification, apply_staleness_fill
+from emhass.connection_manager import error_frames, error_type
 from emhass.forecast import Forecast
 from emhass.forecast_calibration import (
     CALIBRATION_DEFAULT_DAYS,
@@ -37,9 +39,21 @@ from emhass.machine_learning_regressor import MLRegressor
 from emhass.optimization import Optimization
 from emhass.pv_bias_calibration import compute_pv_bias_calibration
 from emhass.retrieve_hass import RetrieveHass
+from emhass.retrieve_hass import publishing as retrieve_hass_publishing
+from emhass.retrieve_hass import read_metadata_text as retrieve_hass_read_metadata_text
+from emhass.retrieve_hass import run_metadata_io as retrieve_hass_run_metadata_io
 from emhass.utils import log_runtime_banner, stage_timer
 
 default_csv_filename = "opt_res_latest.csv"
+# publish-data with no results file (the text of earlier versions)
+NO_RESULTS_TEXT = "File not found error, run an optimization task first."
+# publish-data on the example results file the repository ships
+# (state_files.SHIPPED_RESULTS_SHA256), in the default layout (in a shared layout it is
+# refused with NO_RESULTS_TEXT)
+SHIPPED_RESULTS_TEXT = (
+    "The results file is the example EMHASS ships, not the results of an optimization: "
+    "the values published are the example's. Run an optimization first"
+)
 default_pkl_suffix = "_mlf.pkl"
 default_metadata_json = "metadata.json"
 test_df_literal = "test_df_final.pkl"
@@ -69,8 +83,13 @@ def _record_optim_snapshot(
     opt_res,
     t0_monotonic: float,
     logger: logging.Logger,
-) -> None:
+    origin: str | None = None,
+) -> str | None:
     """Persist a last_run snapshot after an optim wrapper completes.
+
+    ``origin``: what made the plan, when not this EMHASS's own run (see
+    plan_store.record). Returns the saved plan's stamp (plan_store.stamp),
+    or None when the structured plan was not saved.
 
     A dry run stores nothing: the snapshot it would have stored goes in
     ``input_data_dict["run_record"]``, for the dry-run response.
@@ -94,7 +113,7 @@ def _record_optim_snapshot(
         }
         if is_dry_run(input_data_dict):
             input_data_dict["run_record"] = last_run.snapshot(**run)
-            return
+            return None
         ts = last_run.record(input_data_dict["emhass_conf"]["data_path"], **run)
         # Publish the structured plan ONLY for a successful run (OK_OPTIM_STATUSES), reusing
         # the SAME timestamp last_run stamped so /api/v1/plan's generated_at matches
@@ -105,14 +124,16 @@ def _record_optim_snapshot(
         # last_run.OK_OPTIM_STATUSES reuses last_run's own "ok" criterion, so the
         # two endpoints stay consistent (plan published iff last-run is "ok").
         if optim_status in last_run.OK_OPTIM_STATUSES:
-            plan_store.record(
+            return plan_store.record(
                 input_data_dict["emhass_conf"]["data_path"],
                 plan=plan_store.serialize(opt_res),
                 generated_at=ts,
                 schema_version=EMHASS_SCHEMA_VERSION,
+                origin=origin,
             )
     except Exception as exc:  # noqa: BLE001
         logger.warning("last_run: failed to record %s snapshot", action, exc_info=exc)
+    return None
 
 
 def _write_results(input_data_dict: dict, opt_res: pd.DataFrame, filename: str) -> None:
@@ -209,6 +230,19 @@ class PublishContext:
         return self.input_data_dict["fcst"]
 
 
+_TOKENS_SALT = os.urandom(16)  # per process: a digest says nothing of a token
+
+
+def _tokens_digest(tokens) -> str:
+    """A salted digest of a remote-token map (empty for none)."""
+    if not isinstance(tokens, dict) or not tokens:
+        return ""
+    import hashlib
+
+    data = json.dumps(sorted((str(k), str(v)) for k, v in tokens.items())).encode()
+    return hashlib.sha256(_TOKENS_SALT + data).hexdigest()[:16]
+
+
 @dataclass(frozen=True)
 class OptimizationCacheKey:
     """
@@ -241,6 +275,10 @@ class OptimizationCacheKey:
     costfun: str
     plant_conf_hash: str
     optim_conf_structural_hash: str  # Hash of optim_conf keys that affect problem structure
+    # The remote solvers' tokens a coordinator presents, as a salted digest (a
+    # field's value is logged when the cache misses): each token map has its
+    # own optimizer, so no request solves with another's tokens
+    remote_tokens_digest: str = ""
 
 
 class OptimizationCache:
@@ -291,16 +329,55 @@ class OptimizationCache:
                 return None
             return val.total_seconds() if hasattr(val, "total_seconds") else float(val)
 
-        def to_tuple(val):
+        def groups_key(groups) -> tuple:
+            """deferrable_load_groups as the problem bakes them in (#1366).
+
+            Each group is keyed on its names, mutual exclusion flag, weights and
+            max_power. A scalar or a one-entry list is keyed by value, as before. A
+            list of 2 or more entries is keyed by its length only, since its values
+            go into a Parameter refreshed on every run. Unknown group keys are left
+            out. Never raises: a shape the validation would refuse is keyed by repr.
+            """
+            try:
+                key = []
+                for group in groups or []:
+                    max_power = group.get("max_power")
+                    if isinstance(max_power, list):
+                        max_power = (
+                            ("per_step", len(max_power))
+                            if len(max_power) >= 2
+                            else tuple(max_power)
+                        )
+                    weights = group.get("weights")
+                    if isinstance(weights, dict):
+                        weights = tuple(
+                            sorted(
+                                (name, tuple(sorted(w.items())) if isinstance(w, dict) else w)
+                                for name, w in weights.items()
+                            )
+                        )
+                    key.append(
+                        (
+                            tuple(group.get("names", [])),
+                            max_power,
+                            group.get("mutual_exclusion", False),
+                            weights,
+                        )
+                    )
+                return tuple(key)
+            except (AttributeError, TypeError):
+                return (repr(groups),)
+
+        def to_tuple(val) -> tuple:
             """Convert lists/arrays to tuples for hashability."""
             if val is None:
-                return ()
-            if hasattr(val, "tolist"):
-                val = val.tolist()
-            if isinstance(val, list | tuple):
-                # Handle nested lists (e.g., nominal_power with sequences)
-                return tuple(tuple(v) if isinstance(v, list | tuple) else v for v in val)
-            return (val,)
+                items = []
+            else:
+                if hasattr(val, "tolist"):
+                    val = val.tolist()
+                items = val if isinstance(val, list | tuple) else [val]
+            # Handle nested lists (e.g., nominal_power with sequences)
+            return tuple(tuple(v) if isinstance(v, list | tuple) else v for v in items)
 
         def config_hash(cfg: dict, exclude_keys: set | None = None) -> str:
             """Create a stable hash of config dict for cache key comparison.
@@ -368,6 +445,10 @@ class OptimizationCache:
             "cost_forecast_per_deferrable_load",
             # shared_thermal_tanks has its own structural hash field above
             "shared_thermal_tanks",
+            # deferrable_load_groups has its own explicit field below, which keys a
+            # per-step max_power list on its length only: the values go into a
+            # cp.Parameter refreshed on every run (#1366)
+            "deferrable_load_groups",
             # heat_topology is compiled down to the structural fields which ARE
             # part of the cache key (def_load_config_structure,
             # deferrable_load_groups, shared_thermal_tanks). The raw
@@ -470,10 +551,7 @@ class OptimizationCache:
                 optim_conf.get("nominal_power_of_deferrable_loads", [])
             ),
             def_load_config_structure=tuple(def_structure),
-            deferrable_load_groups=tuple(
-                (tuple(g.get("names", [])), g.get("max_power"), g.get("mutual_exclusion", False))
-                for g in optim_conf.get("deferrable_load_groups", [])
-            ),
+            deferrable_load_groups=groups_key(optim_conf.get("deferrable_load_groups")),
             # shared_thermal_tanks change problem structure (new tank state
             # variable + dynamics constraints), so include a structure hash.
             shared_thermal_tanks=tuple(
@@ -502,6 +580,7 @@ class OptimizationCache:
             costfun=costfun,
             plant_conf_hash=config_hash(plant_conf, plant_hash_skips),
             optim_conf_structural_hash=config_hash(optim_conf, optim_conf_runtime_keys),
+            remote_tokens_digest=_tokens_digest(retrieve_hass_conf.get("remote_tokens")),
         )
 
     @classmethod
@@ -609,10 +688,10 @@ async def _retrieve_from_file(
     optim_conf: dict,
 ) -> tuple[bool, object]:
     """Helper to retrieve data from a pickle file and configure variables."""
-    async with aiofiles.open(emhass_conf["data_path"] / test_df_literal, "rb") as inp:
-        content = await inp.read()
-        rh.df_final, days_list, var_list, rh.ha_config = pickle.loads(content)
-        rh.var_list = var_list
+    rh.df_final, days_list, var_list, rh.ha_config = await state_files.load_history(
+        emhass_conf, test_df_literal
+    )
+    rh.var_list = var_list
     # Assign variables based on set_type
     retrieve_hass_conf["sensor_power_load_no_var_loads"] = str(var_list[0])
     if optim_conf.get("set_use_pv", True):
@@ -700,6 +779,13 @@ async def _retrieve_from_hass(
         # A stale battery's sensor shouldn't cost a healthy battery days it did
         # have data for; each battery's fit only reads its own two columns (#1061).
         keep_partial_days=(set_type == "battery_id"),
+        # Lets battery identification hold short silences of its sensors at the
+        # last recorded state (#1073); every other set_type is unchanged.
+        record_staleness=(set_type == "battery_id"),
+        # On the websocket path, a stretch with no statistics reaches battery
+        # identification as a gap, as on REST, instead of being forward filled
+        # (#1360); every other set_type gets the filled frame.
+        keep_websocket_gaps=(set_type == "battery_id"),
     )
     return success, days_list
 
@@ -858,8 +944,9 @@ async def _retrieve_and_fit_pv_model(
                     "training the PV adjustment on unfiltered data."
                 )
         except Exception as e:
+            # The type only: the error's text can quote Home Assistant's reply
             fcst.logger.info(
-                f"Could not retrieve curtailment history ({type(e).__name__}: {e}), "
+                f"Could not retrieve curtailment history ({error_type(e)}), "
                 "training the PV adjustment on unfiltered data."
             )
     # Call data preparation method
@@ -945,9 +1032,10 @@ async def adjust_pv_forecast(
         # Load existing model
         logger.info("Loading existing adjusted PV model from file")
         try:
-            async with aiofiles.open(model_path, "rb") as inp:
-                content = await inp.read()
-                fcst.model_adjust_pv = pickle.loads(content)
+            # An UntrustedPickle is an UnpicklingError: the model is fitted again
+            fcst.model_adjust_pv = await state_files.load_trusted_file(
+                model_path, state_files.KIND_ADJUST_PV, emhass_conf
+            )
         except (pickle.UnpicklingError, EOFError, AttributeError, ImportError) as e:
             logger.error(f"Failed to load existing adjusted PV model: {type(e).__name__}: {str(e)}")
             logger.warning(
@@ -1151,7 +1239,7 @@ def _load_battery_identification_container(json_path: pathlib.Path, logger: logg
     if not json_path.exists():
         return empty
     try:
-        payload = json.loads(json_path.read_bytes())
+        payload = json.loads(_read_battery_identification_bytes(json_path))
     except (KeyError, ValueError, OSError) as e:
         logger.warning(
             f"Battery identification result unreadable ({type(e).__name__}); will re-fit."
@@ -1174,12 +1262,18 @@ def _atomic_json_write(json_path: pathlib.Path, data: dict) -> None:
     Unique temp name (pid + uuid) so overlapping identify_battery calls in
     the same process never share a tmp file before the replace.
     """
-    tmp_path = json_path.with_name(
-        f"battery_identification.json.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    state_files.replace_whole_sync(
+        json_path, json.dumps(data, indent=2).encode("utf-8"), state_files.SHARED_MODE
     )
-    with open(tmp_path, "w", encoding="utf-8") as outp:
-        json.dump(data, outp, indent=2)
-    os.replace(tmp_path, json_path)
+
+
+# The battery identification file is a few KiB; a larger one is not EMHASS's
+_BATTERY_ID_MAX_BYTES = 16 << 20
+
+
+def _read_battery_identification_bytes(json_path: pathlib.Path) -> bytes:
+    """The file's bytes: a regular file only, read without blocking (state_files)."""
+    return state_files.read_regular_file(json_path, nofollow=False, max_size=_BATTERY_ID_MAX_BYTES)
 
 
 def _read_raw_battery_identification_json(json_path: pathlib.Path):
@@ -1193,8 +1287,7 @@ def _read_raw_battery_identification_json(json_path: pathlib.Path):
     foreign shape away before they get a chance to look at it.
     """
     try:
-        with open(json_path, "rb") as inp:
-            return json.loads(inp.read())
+        return json.loads(_read_battery_identification_bytes(json_path))
     except (KeyError, ValueError, OSError):
         return None
 
@@ -1245,7 +1338,7 @@ def _battery_identification_last_attempt(entry) -> dict | None:
     recorded failure - a dict with a truthy ``status`` and a parsable
     ``attempted_at`` - else ``None``.
 
-    Both call sites (the N=1 cache-hit branch and :func:`_battery_fit_is_stale`)
+    The backoff readers (the N=1 cache-hit branch and :func:`_battery_fit_is_stale`)
     fall through to a re-fit when this returns ``None``, so a malformed
     last_attempt (missing, not a dict, no status, unparsable attempted_at -
     e.g. a hand-edited or truncated file) can never become a permanent no-fit
@@ -1263,8 +1356,48 @@ def _battery_identification_last_attempt(entry) -> dict | None:
     return attempt
 
 
+def _battery_id_agreement_hold(entry) -> bool:
+    """
+    True when a retained ok record must not be served because a fit attempt
+    since it was stored was held back by the same-source agreement gate and
+    none has passed since (#1072, #1294).
+
+    The gate holds back a fresh fit above the 0.985 one-way efficiency edge
+    when its cross-check agrees, but a record in that range stored before the
+    gate existed, or fitted from a history too short for the cross-check to
+    run, would otherwise keep being served as the retained record (#1052). So
+    the record is held only when its stored ``eta_charge_symmetric`` is above
+    that same edge and its well-formed ``last_attempt`` carries
+    ``agreement_hold: true`` (the failure recorder keeps the flag through
+    later failures until a fit passes). A record at or below the edge is
+    served as before. A record above the edge is held whatever its own
+    cross-check said: newer data agreeing near the ceiling counts against it.
+
+    No sensor pair is checked here. At N>1 the flag only ever means the
+    record's own pair was held (the failure recorder never records a hold
+    for another pair, it only carries one), and the N>1 publish gate already
+    requires the record's sensors to match the current pair before asking.
+
+    Anything malformed returns False and the record is served as before, so a
+    hand-edited file can never become a silent permanent suppression.
+    """
+    if not isinstance(entry, dict) or entry.get("status") != "ok":
+        return False
+    eta = entry.get("eta_charge_symmetric")
+    edge = battery_identification.SQRT_RTE_HIGH - battery_identification.AGREEMENT_EDGE_MARGIN
+    # bool is an int subclass; NaN and infinity fail the chained comparison.
+    if isinstance(eta, bool) or not isinstance(eta, (int, float)) or not edge < eta < float("inf"):
+        return False
+    attempt = _battery_identification_last_attempt(entry)
+    return attempt is not None and attempt.get("agreement_hold") is True
+
+
 def _record_battery_identification_failed_attempt(
-    existing: dict | None, status: str, messages: list[str], sensors: dict | None = None
+    existing: dict | None,
+    status: str,
+    messages: list[str],
+    sensors: dict | None = None,
+    agreement_hold: bool = False,
 ) -> dict:
     """
     Build the payload/slot to persist for a failed identification attempt.
@@ -1285,6 +1418,19 @@ def _record_battery_identification_failed_attempt(
     sensor_battery_state_of_charge on a cache hit), so recording sensors
     there would be dead data.
 
+    ``agreement_hold`` is the result's flag from the same-source agreement
+    gate. Against a retained ok record the flag means "the record's own
+    sensor pair was held and no fit has passed since":
+    ``"agreement_hold": true`` is recorded in ``last_attempt`` when the gate
+    held this attempt and it was made against the record's own pair (always
+    at N=1, which passes no ``sensors``), or when the previous well-formed
+    last_attempt already carried it, whatever pair this attempt used. A gate
+    hold against another pair is not recorded, so it can never suppress this
+    record after the list is edited back. With no retained ok record the
+    flag is recorded as given. Every other attempt keeps the same keys as
+    before. It is what stops a retained near-ceiling record being served
+    (see :func:`_battery_id_agreement_hold`).
+
     ``existing`` must already be known to be the SAME schema shape this
     caller expects (flat v1 at N=1, a v2 container slot at N>1): this
     function only distinguishes "ok" from "not ok" within that shape, it
@@ -1303,7 +1449,24 @@ def _record_battery_identification_failed_attempt(
         attempt["sensors"] = sensors
     if isinstance(existing, dict) and existing.get("status") == "ok":
         new_payload = dict(existing)
+        # Only a hold of the record's own pair counts. A hold lasts until a fit
+        # passes (a pass replaces the record and its last_attempt), so a later
+        # failure for another reason, or against another pair and back, keeps
+        # it rather than serving the record again.
+        own_pair = sensors is None or (
+            isinstance(sensors, dict)
+            and _battery_id_sensors_match(
+                existing.get("sensors"), sensors.get("power"), sensors.get("soc")
+            )
+        )
+        previous = _battery_identification_last_attempt(existing)
+        if (agreement_hold is True and own_pair) or (
+            previous is not None and previous.get("agreement_hold") is True
+        ):
+            attempt["agreement_hold"] = True
     else:
+        if agreement_hold is True:
+            attempt["agreement_hold"] = True
         new_payload = {"schema_version": _BATTERY_ID_SCHEMA_VERSION_V1}
     new_payload["last_attempt"] = attempt
     return new_payload
@@ -1638,11 +1801,12 @@ async def identify_battery(
             test_df_literal,
         )
     except Exception as e:
+        # The type only: the error's text can quote Home Assistant's reply
         logger.warning(
-            f"Battery identification failed unexpectedly ({type(e).__name__}: {e}); "
-            "keeping configured battery values.",
-            exc_info=True,
+            f"Battery identification failed unexpectedly ({error_type(e)}); "
+            "keeping configured battery values."
         )
+        logger.debug("Battery identification failed at:\n%s", error_frames(e))
 
 
 async def _identify_battery_impl(
@@ -1677,14 +1841,26 @@ async def _identify_battery_impl(
             json_path, max_age_hours, logger, label="Battery identification model"
         ):
             try:
-                with open(json_path, "rb") as inp:
-                    payload = json.loads(inp.read())
+                payload = json.loads(
+                    await asyncio.to_thread(_read_battery_identification_bytes, json_path)
+                )
             except (KeyError, ValueError, OSError) as e:
                 logger.warning(
                     f"Battery identification result unreadable ({type(e).__name__}); will re-fit."
                 )
                 payload = None
             if payload is not None and payload.get("status") == "ok":
+                if _battery_id_agreement_hold(payload):
+                    logger.info(
+                        "Battery identification: stored estimate (one-way efficiency %s) is "
+                        "above %.3f and a later fit was held back by the agreement check "
+                        "with none passing since, so it is not served; keeping configured "
+                        "battery values, backing off until max_age.",
+                        _battery_id_safe_log_value(payload.get("eta_charge_symmetric")),
+                        battery_identification.SQRT_RTE_HIGH
+                        - battery_identification.AGREEMENT_EDGE_MARGIN,
+                    )
+                    return
                 _log_battery_identification_summary(logger, payload, plant_conf)
                 if tier == "suggest":
                     _log_battery_identification_recommendation(logger, payload, plant_conf)
@@ -1743,6 +1919,16 @@ async def _identify_battery_impl(
             )
             return
         configured_capacity_wh = float(plant_conf.get("battery_nominal_energy_capacity", 0) or 0)
+        df = apply_staleness_fill(
+            df,
+            power_col,
+            soc_col,
+            getattr(rh, "bucket_last_state", {}),
+            getattr(rh, "marker_buckets", {}),
+            retrieve_hass_conf.get("optimization_time_step"),
+            logger,
+            row_counts=getattr(rh, "bucket_row_count", {}),
+        )
         result = BatteryIdentification(
             logger, time_step=retrieve_hass_conf.get("optimization_time_step")
         ).identify(df, power_col, soc_col, configured_capacity_wh)
@@ -1802,7 +1988,7 @@ async def _identify_battery_impl(
                 )
                 return
             new_payload = _record_battery_identification_failed_attempt(
-                existing, result.status, result.messages
+                existing, result.status, result.messages, agreement_hold=result.agreement_hold
             )
             _atomic_json_write(json_path, new_payload)
             logger.warning(
@@ -1921,6 +2107,18 @@ async def _identify_battery_impl(
                 and entry.get("status") == "ok"
                 and entry_matches_current_pair
             ):
+                if _battery_id_agreement_hold(entry):
+                    logger.info(
+                        "Battery %d identification: stored estimate (one-way efficiency %s) is "
+                        "above %.3f and a later fit was held back by the agreement check "
+                        "with none passing since, so it is not served; keeping configured "
+                        "battery values, backing off until max_age.",
+                        k,
+                        _battery_id_safe_log_value(entry.get("eta_charge_symmetric")),
+                        battery_identification.SQRT_RTE_HIGH
+                        - battery_identification.AGREEMENT_EDGE_MARGIN,
+                    )
+                    continue
                 _log_battery_identification_summary(logger, entry, plant_conf, k=k)
                 if tier == "suggest":
                     _log_battery_identification_recommendation(logger, entry, plant_conf, k=k)
@@ -1948,9 +2146,21 @@ async def _identify_battery_impl(
         configured_capacity_wh = float(
             _batt_conf_val(plant_conf.get("battery_nominal_energy_capacity", 0), k) or 0
         )
+        # Only this battery's two columns change; the shared frame stays as
+        # retrieved for the other batteries.
+        df_k = apply_staleness_fill(
+            df,
+            power_col,
+            soc_col,
+            getattr(rh, "bucket_last_state", {}),
+            getattr(rh, "marker_buckets", {}),
+            retrieve_hass_conf.get("optimization_time_step"),
+            logger,
+            row_counts=getattr(rh, "bucket_row_count", {}),
+        )
         result = BatteryIdentification(
             logger, time_step=retrieve_hass_conf.get("optimization_time_step")
-        ).identify(df, power_col, soc_col, configured_capacity_wh)
+        ).identify(df_k, power_col, soc_col, configured_capacity_wh)
         for msg in result.messages:
             logger.info("Battery %d identification: %s", k, msg)
         if not result.is_ok:
@@ -1994,7 +2204,11 @@ async def _identify_battery_impl(
                 str(k)
             )
             failed_entry = _record_battery_identification_failed_attempt(
-                prior, result.status, result.messages, sensors={"power": power_col, "soc": soc_col}
+                prior,
+                result.status,
+                result.messages,
+                sensors={"power": power_col, "soc": soc_col},
+                agreement_hold=result.agreement_hold,
             )
             _write_battery_identification_container(json_path, logger, k, failed_entry)
             logger.warning(
@@ -2278,9 +2492,7 @@ async def _prepare_ml_fit_predict(ctx: SetupContext):
     if ctx.get_data_from_file:
         filename = model_type + ".pkl"
         filename_path = utils.data_file_path(ctx.emhass_conf["data_path"], filename)
-        async with aiofiles.open(filename_path, "rb") as inp:
-            content = await inp.read()
-            df_input_data, _, _, _ = pickle.loads(content)
+        df_input_data, _, _, _ = await state_files.load_history(ctx.emhass_conf, filename_path.name)
         df_input_data = df_input_data[df_input_data.index[-1] - pd.offsets.Day(days_to_retrieve) :]
         return {"df_input_data": df_input_data}
     else:
@@ -2299,19 +2511,38 @@ async def _prepare_ml_fit_predict(ctx: SetupContext):
         return {"df_input_data": ctx.rh.df_final.copy()}
 
 
+def _read_regressor_csv(emhass_conf: dict, csv_file: str, logger: logging.Logger):
+    """The regressor's CSV file from the data folder, as a DataFrame, or None (logged).
+
+    In a shared layout (state_files) it is read by name without following a link, and
+    a .csv file EMHASS wrote itself (export-influxdb-to-csv) is found in the private
+    folder when the data folder has none of that name."""
+    folder = state_files.input_dir(emhass_conf)
+    path = folder / utils.data_file_path(folder, csv_file).name
+    own = pathlib.Path(emhass_conf["data_path"]) / path.name
+    try:
+        if state_files.input_file_exists(emhass_conf, path):
+            return pd.read_csv(state_files.input_source(emhass_conf, path), parse_dates=True)
+        if state_files.shared_layout(emhass_conf) and own.suffix.lower() == ".csv":
+            content = state_files.read_regular_file(own, nofollow=True)
+            return pd.read_csv(io.BytesIO(content), parse_dates=True)
+    except FileNotFoundError:
+        pass
+    except state_files.NotARegularFile as exc:
+        logger.error("The CSV file %s was not read: %s", csv_file, exc)
+        return None
+    logger.error(f"The CSV file {csv_file} was not found in path: {folder}")
+    return None
+
+
 def _prepare_regressor_fit(ctx: SetupContext):
     """Helper to prepare data for Regressor fit/predict."""
     csv_file = ctx.params["passed_data"].get("csv_file", None)
     if not csv_file:
         ctx.logger.error("csv_file is required for regressor actions but was not provided.")
         return None
-    filename_path = utils.data_file_path(ctx.emhass_conf["data_path"], csv_file)
-    if filename_path.is_file():
-        df_input_data = pd.read_csv(filename_path, parse_dates=True)
-    else:
-        ctx.logger.error(
-            f"The CSV file {csv_file} was not found in path: {ctx.emhass_conf['data_path']}"
-        )
+    df_input_data = _read_regressor_csv(ctx.emhass_conf, csv_file, ctx.logger)
+    if df_input_data is None:
         return None
     # Validate columns
     required_columns = []
@@ -2348,6 +2579,11 @@ def _apply_cached_opt_runtime_updates(
         opt.var_prod_price = fcst.var_prod_price
     opt.plant_conf = plant_conf
     opt.optim_conf = optim_conf
+    # The time zone is not part of the cache key: a run in another zone (a request's
+    # time_zone) reuses the problem, and its own zone is used for it
+    time_zone = (input_data_dict.get("retrieve_hass_conf") or {}).get("time_zone")
+    if time_zone is not None:
+        opt.time_zone = time_zone
     opt.update_thermal_start_temps(optim_conf)
     opt.update_battery_power_limits(plant_conf)
     runtime_solver_opts = [
@@ -2358,6 +2594,54 @@ def _apply_cached_opt_runtime_updates(
     for key in runtime_solver_opts:
         if key in optim_conf:
             opt.optim_conf[key] = optim_conf[key]
+
+
+# The errors a value of the wrong type or shape in the run's settings raises while the
+# run is set up; answered with SETTINGS_REFUSED (a 400), not a 500
+_SHAPE_ERRORS = (ValueError, TypeError, KeyError, AttributeError, IndexError)
+# Errors of that kind with their own answer
+_OWN_ANSWER_ERRORS = (utils.SocFractionError, utils.InverterConfigError, utils.BatteryConfigError)
+# The package's own directory: the last frame of an error in it is the one logged
+_EMHASS_DIR = pathlib.Path(__file__).resolve().parent
+SETTINGS_REFUSED = (
+    "The run's settings could not be used: a value has the wrong type or shape; see the log"
+)
+
+
+def error_place(exc: BaseException) -> str:
+    """The text ``" at <file>:<line>"`` for the last place in EMHASS ``exc`` passed (the
+    last frame of its traceback when none is in EMHASS), or "" when it has no traceback."""
+    where = traceback.extract_tb(exc.__traceback__)
+    ours = [frame for frame in where if _EMHASS_DIR in pathlib.Path(frame.filename).parents]
+    frame = (ours or where)[-1] if where else None
+    return f" at {pathlib.Path(frame.filename).name}:{frame.lineno}" if frame else ""
+
+
+def _settings_refused(exc: BaseException, logger: logging.Logger) -> utils.RuntimeParamError:
+    """The fixed RuntimeParamError for ``exc``. The error line names its type and the
+    last place in EMHASS it passed, never its text: that can quote the value, and the dry
+    run returns the warnings and errors it logs. The text of a utils.SettingsError, which
+    names settings and counts only, is logged as it is. The whole error, with its
+    traceback, is logged at DEBUG level, which the dry run does not return."""
+    place = error_place(exc)
+    if isinstance(exc, utils.SettingsError):
+        logger.error("The run's settings could not be used (%s%s): %s", "SettingsError", place, exc)
+    else:
+        logger.error("The run's settings could not be used (%s%s)", type(exc).__name__, place)
+    logger.debug("The run's settings could not be used, the error in full:", exc_info=exc)
+    return utils.RuntimeParamError(SETTINGS_REFUSED)
+
+
+def _built(logger: logging.Logger, build, *args, **kwargs):
+    """``build(*args, **kwargs)``: the run's Forecast, its Optimization or the cache
+    lookup that hashes its settings. A value of the wrong type or shape they meet is
+    answered as treat_runtimeparams answers it (_settings_refused)."""
+    try:
+        return build(*args, **kwargs)
+    except (utils.RuntimeParamError, *_OWN_ANSWER_ERRORS):
+        raise
+    except _SHAPE_ERRORS as exc:
+        raise _settings_refused(exc, logger) from None
 
 
 async def set_input_data_dict(
@@ -2410,6 +2694,11 @@ async def set_input_data_dict(
             dry_run,
             opened,
         )
+    except state_files.InputFileRefused:
+        # a link, FIFO, folder, oversized or unreadable input file in a shared data
+        # folder: the action stops with a fixed text, as for any other setup failure
+        logger.error(state_files.INPUT_REFUSED_TEXT)
+        input_data_dict = False
     except BaseException:
         for rh in opened:
             await rh.close()
@@ -2463,6 +2752,13 @@ async def _set_input_data_dict(
         # The fraction-vs-percentage, inverter and battery count errors are already
         # logged. Stop before the solver.
         return False
+    except utils.RuntimeParamError:
+        raise
+    except _SHAPE_ERRORS as exc:
+        # A value of the wrong type or shape (a def_load_config entry that is not an
+        # object, a soc_init that is not a number, a forecast mapping with a key that is
+        # not a time...) fails deep in the parsing: a 400 with a fixed text, not a 500.
+        raise _settings_refused(exc, logger) from None
     log_runtime_banner(logger, optim_conf=optim_conf)
     if isinstance(params, str):
         params = dict(orjson.loads(params))
@@ -2480,9 +2776,7 @@ async def _set_input_data_dict(
     opened.append(rh)
     # Retrieve HA config
     if get_data_from_file:
-        async with aiofiles.open(emhass_conf["data_path"] / test_df_literal, "rb") as inp:
-            content = await inp.read()
-            _, _, _, rh.ha_config = pickle.loads(content)
+        _, _, _, rh.ha_config = await state_files.load_history(emhass_conf, test_df_literal)
     elif not await rh.get_ha_config():
         return False
     if isinstance(params, dict):
@@ -2517,7 +2811,9 @@ async def _set_input_data_dict(
         (params.get("passed_data") or {}).pop("forecast_start", None)
         logger.debug(f"Skipping Optimization creation for action: {set_type}")
     else:
-        fcst = Forecast(
+        fcst = _built(
+            logger,
+            Forecast,
             retrieve_hass_conf,
             optim_conf,
             plant_conf,
@@ -2536,7 +2832,9 @@ async def _set_input_data_dict(
             # live solve would then warm-start from, and carry thermal state
             # from, the dry run - and storing would evict the live problem.
             # The price is a cold start for the dry run, nothing else.
-            opt = Optimization(
+            opt = _built(
+                logger,
+                Optimization,
                 retrieve_hass_conf,
                 optim_conf,
                 plant_conf,
@@ -2564,8 +2862,15 @@ async def _set_input_data_dict(
             # these like thermal_battery to restore warm-starting.)
             use_optim_cache = not optim_conf.get("shared_thermal_tanks")
             opt = (
-                OptimizationCache.get(
-                    optim_conf, plant_conf, costfun, retrieve_hass_conf, logger, _num_ts
+                _built(
+                    logger,
+                    OptimizationCache.get,
+                    optim_conf,
+                    plant_conf,
+                    costfun,
+                    retrieve_hass_conf,
+                    logger,
+                    _num_ts,
                 )
                 if use_optim_cache
                 else None
@@ -2577,7 +2882,9 @@ async def _set_input_data_dict(
                         "OptimizationCache bypassed: shared_thermal_tanks present; "
                         "rebuilding so MPC tank-temperature feedback is honored (#970)"
                     )
-                opt = Optimization(
+                opt = _built(
+                    logger,
+                    Optimization,
                     retrieve_hass_conf,
                     optim_conf,
                     plant_conf,
@@ -2605,6 +2912,7 @@ async def _set_input_data_dict(
                                 "fcst": fcst,
                                 "optim_conf": optim_conf,
                                 "plant_conf": plant_conf,
+                                "retrieve_hass_conf": retrieve_hass_conf,
                             },
                             logger,
                         )
@@ -2615,8 +2923,27 @@ async def _set_input_data_dict(
                             "fcst": fcst,
                             "optim_conf": optim_conf,
                             "plant_conf": plant_conf,
+                            "retrieve_hass_conf": retrieve_hass_conf,
                         },
                         logger,
+                    )
+        if opt is not None:
+            # Under _solve_lock, as the cache-hit updates above: a cached
+            # optimizer may be solving for another request.
+            lock = getattr(opt, "_solve_lock", None)
+            with lock if lock is not None else contextlib.nullcontext():
+                # A coordinator backend asks remote solvers to run their part of a
+                # live plan only: a dry run has no effect anywhere
+                opt.fed_dry_run = bool((params.get("passed_data") or {}).get("dry_run", False))
+                # The remote solvers' tokens as configured now: a cached problem keeps
+                # the retrieve_hass_conf it was built with, which a rotated token
+                # leaves stale.
+                if (
+                    "remote_tokens" in retrieve_hass_conf
+                    or "remote_tokens" in opt.retrieve_hass_conf
+                ):
+                    opt.retrieve_hass_conf["remote_tokens"] = dict(
+                        retrieve_hass_conf.get("remote_tokens") or {}
                     )
     # Create SetupContext
     ctx = SetupContext(
@@ -3158,6 +3485,10 @@ async def naive_mpc_optim(
         "battery_discharge_energy_max", None
     )
     def_availability = input_data_dict["params"]["passed_data"].get("def_availability", None)
+    battery_discharge_availability = input_data_dict["params"]["passed_data"].get(
+        "battery_discharge_availability", None
+    )
+    soc_floor = input_data_dict["params"]["passed_data"].get("soc_floor", None)
     current_period_peak = input_data_dict["params"]["passed_data"].get("current_period_peak", None)
     capacity_charge_window = input_data_dict["params"]["passed_data"].get(
         "capacity_charge_window", None
@@ -3209,6 +3540,8 @@ async def naive_mpc_optim(
                     stage_times=input_data_dict["stage_times"],
                     p_pv_plants=input_data_dict.get("p_pv_plants"),
                     pv_plant_inverters=input_data_dict.get("pv_plant_inverters"),
+                    battery_discharge_availability=battery_discharge_availability,
+                    soc_floor=soc_floor,
                 )
         else:
             opt_res_naive_mpc = opt.perform_naive_mpc_optim(
@@ -3234,6 +3567,8 @@ async def naive_mpc_optim(
                 stage_times=input_data_dict["stage_times"],
                 p_pv_plants=input_data_dict.get("p_pv_plants"),
                 pv_plant_inverters=input_data_dict.get("pv_plant_inverters"),
+                battery_discharge_availability=battery_discharge_availability,
+                soc_floor=soc_floor,
             )
     # Save CSV file for publish_data
     if save_data_to_file:
@@ -3329,7 +3664,13 @@ async def forecast_model_fit(
         filename = model_type + default_pkl_suffix
         filename_path = utils.data_file_path(input_data_dict["emhass_conf"]["data_path"], filename)
         # Whole, so a run loading the model at the same moment never reads half of it.
-        await utils.replace_file(filename_path, pickle.dumps(mlf, pickle.HIGHEST_PROTOCOL))
+        await state_files.save_signed(
+            mlf,
+            state_files.KIND_MLFORECASTER,
+            input_data_dict["emhass_conf"],
+            filename_path,
+            logger,
+        )
         logger.debug("saved model to " + str(filename_path))
     return df_pred, df_pred_backtest, mlf
 
@@ -3428,6 +3769,21 @@ async def pv_bias_calibration(runtimeparams: str | dict | None, logger: logging.
 
     if not isinstance(payload, dict):
         raise ValueError("pv-bias-calibration payload must be a JSON object")
+    # This action does not go through treat_runtimeparams: its own bounds are here.
+    faults = utils.bounded_value_faults(payload)
+    if faults:
+        raise utils.RuntimeParamError(faults[0])
+    payload = {**payload, **utils.bounded_value_forms(payload)}
+    for key in ("p10", "p50", "actual", "curtailed"):
+        if isinstance(payload.get(key), list) and len(payload[key]) > utils.MAX_PV_BIAS_ROWS:
+            raise utils.RuntimeParamError(
+                f"{key} must have at most {utils.MAX_PV_BIAS_ROWS} entries"
+            )
+        # A list of lists would pass the row count with any number of values
+        if isinstance(payload.get(key), list) and any(
+            isinstance(entry, list | dict) for entry in payload[key]
+        ):
+            raise utils.RuntimeParamError(f"{key} must be a list of numbers, not of lists")
 
     missing = [key for key in ("p10", "p50", "actual") if key not in payload]
     if missing:
@@ -3486,10 +3842,14 @@ async def forecast_model_predict(
     filename_path = utils.data_file_path(input_data_dict["emhass_conf"]["data_path"], filename)
     if not debug:
         if filename_path.is_file():
-            async with aiofiles.open(filename_path, "rb") as inp:
-                content = await inp.read()
-                mlf = pickle.loads(content)
-                logger.debug("loaded saved model from " + str(filename_path))
+            try:
+                mlf = await state_files.load_trusted_file(
+                    filename_path, state_files.KIND_MLFORECASTER, input_data_dict["emhass_conf"]
+                )
+            except state_files.UntrustedPickle as exc:
+                logger.error("%s. Run forecast-model-fit to fit it again", exc)
+                return
+            logger.debug("loaded saved model from " + str(filename_path))
         else:
             logger.error(
                 "The ML forecaster file ("
@@ -3581,10 +3941,14 @@ async def forecast_model_tune(
     filename_path = utils.data_file_path(input_data_dict["emhass_conf"]["data_path"], filename)
     if not debug:
         if filename_path.is_file():
-            async with aiofiles.open(filename_path, "rb") as inp:
-                content = await inp.read()
-                mlf = pickle.loads(content)
-                logger.debug("loaded saved model from " + str(filename_path))
+            try:
+                mlf = await state_files.load_trusted_file(
+                    filename_path, state_files.KIND_MLFORECASTER, input_data_dict["emhass_conf"]
+                )
+            except state_files.UntrustedPickle as exc:
+                logger.error("%s. Run forecast-model-fit to fit it again", exc)
+                return None, None
+            logger.debug("loaded saved model from " + str(filename_path))
         else:
             logger.error(
                 "The ML forecaster file ("
@@ -3606,7 +3970,13 @@ async def forecast_model_tune(
         filename = model_type + default_pkl_suffix
         filename_path = utils.data_file_path(input_data_dict["emhass_conf"]["data_path"], filename)
         # Whole, so a run loading the model at the same moment never reads half of it.
-        await utils.replace_file(filename_path, pickle.dumps(mlf, pickle.HIGHEST_PROTOCOL))
+        await state_files.save_signed(
+            mlf,
+            state_files.KIND_MLFORECASTER,
+            input_data_dict["emhass_conf"],
+            filename_path,
+            logger,
+        )
         logger.debug("Saved model to " + str(filename_path))
     return df_pred_optim, mlf
 
@@ -3664,8 +4034,13 @@ async def regressor_model_fit(
     if not debug:
         filename = model_type + "_mlr.pkl"
         filename_path = utils.data_file_path(input_data_dict["emhass_conf"]["data_path"], filename)
-        async with aiofiles.open(filename_path, "wb") as outp:
-            await outp.write(pickle.dumps(mlr, pickle.HIGHEST_PROTOCOL))
+        await state_files.save_signed(
+            mlr,
+            state_files.KIND_MLREGRESSOR,
+            input_data_dict["emhass_conf"],
+            filename_path,
+            logger,
+        )
     return mlr
 
 
@@ -3693,9 +4068,13 @@ async def regressor_model_predict(
     filename_path = utils.data_file_path(input_data_dict["emhass_conf"]["data_path"], filename)
     if not debug:
         if filename_path.is_file():
-            async with aiofiles.open(filename_path, "rb") as inp:
-                content = await inp.read()
-                mlr = pickle.loads(content)
+            try:
+                mlr = await state_files.load_trusted_file(
+                    filename_path, state_files.KIND_MLREGRESSOR, input_data_dict["emhass_conf"]
+                )
+            except state_files.UntrustedPickle as exc:
+                logger.error("%s. Run regressor-model-fit to fit it again", exc)
+                return False
         else:
             logger.error(
                 "The ML forecaster file was not found, please run a model fit method before this predict method",
@@ -3874,7 +4253,18 @@ async def export_influxdb_to_csv(
     df_export[numeric_cols] = df_export[numeric_cols].round(decimal_places)
     # Save to CSV
     csv_path = utils.data_file_path(data_path, csv_filename)
-    df_export.to_csv(csv_path, index=False)
+    conf = emhass_conf if input_data_dict is None else input_data_dict["emhass_conf"]
+    if state_files.shared_layout(conf):
+        # a shared layout: replaced whole, never through a link
+        try:
+            await state_files.write_data_file(
+                conf, csv_path, df_export.to_csv(index=False).encode("utf-8")
+            )
+        except OSError as exc:
+            logger.error("%s could not be written (%s)", csv_filename, type(exc).__name__)
+            return False
+    else:
+        df_export.to_csv(csv_path, index=False)
     logger.info(f"✓ Successfully exported to {csv_filename}")
     logger.info(f"  Rows: {df_export.shape[0]}")
     logger.info(f"  Columns: {list(df_export.columns)}")
@@ -3921,15 +4311,18 @@ async def _publish_from_saved_entities(
         logger.warning(f"No saved entity json files that match prefix: {publish_prefix}")
         logger.warning("Falling back to opt_res_latest")
         return None
-    opt_res_list = []
-    opt_res_list_names = []
-    for entity in entity_path_contents:
+    # Posted control entities first; the frame keeps the folder's order
+    posted = {}
+    for entity in await _in_publish_order(entity_path_contents, entity_path):
         if publish_prefix == "all" or publish_prefix in entity:
             entity_data = await publish_json(entity, input_data_dict, entity_path, logger)
             if isinstance(entity_data, bool):
                 return None  # Error occurred
-            opt_res_list.append(entity_data)
-            opt_res_list_names.append(entity.replace(".json", ""))
+            posted[entity] = entity_data
+    opt_res_list = [posted[entity] for entity in entity_path_contents if entity in posted]
+    opt_res_list_names = [
+        entity.replace(".json", "") for entity in entity_path_contents if entity in posted
+    ]
     opt_res = pd.concat(opt_res_list, axis=1)
     opt_res.columns = opt_res_list_names
     return opt_res
@@ -3946,9 +4339,23 @@ def _load_opt_res_latest(
         filename = default_csv_filename
     file_path = input_data_dict["emhass_conf"]["data_path"] / filename
     if not file_path.exists():
-        logger.error("File not found error, run an optimization task first.")
+        logger.error(NO_RESULTS_TEXT)
         return None
-    opt_res_latest = pd.read_csv(file_path, index_col="timestamp")
+    with open(file_path, "rb") as f:
+        raw = f.read()
+    if state_files.is_shipped_results(raw):
+        # The example the image copies into the DATA_PATH folder when it has none: its
+        # numbers are no plan for this installation
+        if state_files.shared_layout(input_data_dict["emhass_conf"]):
+            # A shared layout: earlier versions read the results from the configured data folder, so
+            # with none there (a new install, or a file the take-over refused) it answered
+            # this; the example in the private folder changes nothing
+            logger.error(NO_RESULTS_TEXT)
+            return None
+        # The default layout: earlier versions published the example from this folder, and the
+        # repository's own checks exercise publish-data that way, so a warning only
+        logger.warning(SHIPPED_RESULTS_TEXT)
+    opt_res_latest = pd.read_csv(io.BytesIO(raw), index_col="timestamp")
     opt_res_latest.index = pd.to_datetime(opt_res_latest.index, utc=True).tz_convert(
         input_data_dict["retrieve_hass_conf"]["time_zone"]
     )
@@ -4049,28 +4456,41 @@ def _curtailing_inverters(ctx: PublishContext, pv_inverters: set[int]) -> set[in
     return {i for i in pv_inverters if i < len(flags) and flags[i]}
 
 
-async def _publish_per_inverter_sensors(
+@dataclass(frozen=True)
+class _PowerPost:
+    """One power sensor of the forecasts and inverter setpoints: its plan column, entity,
+    unit and name, and whether it is a setpoint (curtailment, hybrid inverter), which a
+    publish posts with the control entities, or a forecast (load, PV, spill)."""
+
+    column: str
+    entity_id: str
+    unit_of_measurement: str
+    friendly_name: str
+    setpoint: bool
+
+
+def _per_inverter_posts(
     ctx: PublishContext,
     opt_res_latest: pd.DataFrame,
     num_inverters: int,
     pv_inverters: set[int],
     curtailing: set[int],
-) -> list[str]:
-    """Publish one sensor per inverter for the per-inverter plan columns (#1150).
+) -> list[_PowerPost]:
+    """One sensor per inverter for the per-inverter plan columns (#1150).
 
     Only inverters 0 to num_inverters - 1 are read, so columns of a stale plan from a
     larger fleet are ignored. A column the topology expects but the plan lacks is
     skipped with a warning; the spill column is optional and never warns. Curtailment
     is published only for an inverter in ``curtailing``.
     """
-    cols: list[str] = []
+    posts: list[_PowerPost] = []
     for i in range(num_inverters):
-        # (sensor, whether the topology expects the column for this inverter)
-        sensors = [(_INVERTER_PV_SENSOR, i in pv_inverters)]
+        # (sensor, whether the topology expects the column for this inverter, setpoint)
+        sensors = [(_INVERTER_PV_SENSOR, i in pv_inverters, False)]
         if i in curtailing:
-            sensors.append((_INVERTER_CURTAILMENT_SENSOR, True))
-        sensors += [(_INVERTER_SPILL_SENSOR, False), (_INVERTER_HYBRID_SENSOR, True)]
-        for (prefix, entity_template, name_template), expected in sensors:
+            sensors.append((_INVERTER_CURTAILMENT_SENSOR, True, True))
+        sensors += [(_INVERTER_SPILL_SENSOR, False, False), (_INVERTER_HYBRID_SENSOR, True, True)]
+        for (prefix, entity_template, name_template), expected, setpoint in sensors:
             column = f"{prefix}_{i}"
             # An expected column that is missing warns; an optional one is just skipped.
             present = (
@@ -4080,52 +4500,38 @@ async def _publish_per_inverter_sensors(
             )
             if not present:
                 continue
-            await ctx.rh.post_data(
-                opt_res_latest[column],
-                ctx.idx,
-                entity_template.format(i=i),
-                "power",
-                "W",
-                name_template.format(i=i),
-                type_var="power",
-                **ctx.common_kwargs,
+            posts.append(
+                _PowerPost(
+                    column,
+                    entity_template.format(i=i),
+                    "W",
+                    name_template.format(i=i),
+                    setpoint,
+                )
             )
-            cols.append(column)
-    return cols
+    return posts
 
 
-async def _publish_standard_forecasts(
-    ctx: PublishContext, opt_res_latest: pd.DataFrame
-) -> list[str]:
-    """Publish PV, Load, Curtailment, and Hybrid Inverter data."""
-    cols = []
-    # Load Forecast
-    custom_load = ctx.params["passed_data"]["custom_load_forecast_id"]
-    await ctx.rh.post_data(
-        opt_res_latest["P_Load"],
-        ctx.idx,
-        custom_load["entity_id"],
-        "power",
-        custom_load["unit_of_measurement"],
-        custom_load["friendly_name"],
-        type_var="power",
-        **ctx.common_kwargs,
+def _custom_power_post(ctx: PublishContext, column: str, key: str, setpoint: bool) -> _PowerPost:
+    """The sensor of ``column`` named by the passed_data entry ``key``."""
+    custom = ctx.params["passed_data"][key]
+    return _PowerPost(
+        column,
+        custom["entity_id"],
+        custom["unit_of_measurement"],
+        custom["friendly_name"],
+        setpoint,
     )
-    cols.append("P_Load")
-    # PV Forecast
+
+
+def _forecast_and_setpoint_posts(
+    ctx: PublishContext, opt_res_latest: pd.DataFrame
+) -> list[_PowerPost]:
+    """The PV, load, curtailment and hybrid inverter sensors to publish, in the summary's
+    column order: load, PV, curtailment, hybrid inverter, then per inverter."""
+    posts = [_custom_power_post(ctx, "P_Load", "custom_load_forecast_id", False)]
     if "P_PV" in opt_res_latest.columns:
-        custom_pv = ctx.params["passed_data"]["custom_pv_forecast_id"]
-        await ctx.rh.post_data(
-            opt_res_latest["P_PV"],
-            ctx.idx,
-            custom_pv["entity_id"],
-            "power",
-            custom_pv["unit_of_measurement"],
-            custom_pv["friendly_name"],
-            type_var="power",
-            **ctx.common_kwargs,
-        )
-        cols.append("P_PV")
+        posts.append(_custom_power_post(ctx, "P_PV", "custom_pv_forecast_id", False))
     num_inverters = _publish_num_inverters(ctx)
     pv_inverters: set[int] = set()
     curtailing: set[int] = set()
@@ -4140,43 +4546,40 @@ async def _publish_standard_forecasts(
         )
         publish_hybrid = _plan_column_present(ctx, opt_res_latest, "P_hybrid_inverter")
     else:
-        publish_curtailment = ctx.plant_conf["compute_curtailment"]
-        publish_hybrid = ctx.plant_conf["inverter_is_hybrid"]
-    # Curtailment
+        # Checked before the first post: a plan made before the option was switched on
+        # lacks the column, and the rest is still published.
+        publish_curtailment = ctx.plant_conf["compute_curtailment"] and _plan_column_present(
+            ctx, opt_res_latest, "P_PV_curtailment"
+        )
+        publish_hybrid = ctx.plant_conf["inverter_is_hybrid"] and _plan_column_present(
+            ctx, opt_res_latest, "P_hybrid_inverter"
+        )
     if publish_curtailment:
-        custom_curt = ctx.params["passed_data"]["custom_pv_curtailment_id"]
-        await ctx.rh.post_data(
-            opt_res_latest["P_PV_curtailment"],
-            ctx.idx,
-            custom_curt["entity_id"],
-            "power",
-            custom_curt["unit_of_measurement"],
-            custom_curt["friendly_name"],
-            type_var="power",
-            **ctx.common_kwargs,
-        )
-        cols.append("P_PV_curtailment")
-    # Hybrid Inverter
+        posts.append(_custom_power_post(ctx, "P_PV_curtailment", "custom_pv_curtailment_id", True))
     if publish_hybrid:
-        custom_inv = ctx.params["passed_data"]["custom_hybrid_inverter_id"]
+        posts.append(
+            _custom_power_post(ctx, "P_hybrid_inverter", "custom_hybrid_inverter_id", True)
+        )
+    if num_inverters > 1:
+        posts += _per_inverter_posts(ctx, opt_res_latest, num_inverters, pv_inverters, curtailing)
+    return posts
+
+
+async def _publish_power_posts(
+    ctx: PublishContext, opt_res_latest: pd.DataFrame, posts: list[_PowerPost]
+) -> None:
+    """Post the power sensors ``posts`` in their order."""
+    for post in posts:
         await ctx.rh.post_data(
-            opt_res_latest["P_hybrid_inverter"],
+            opt_res_latest[post.column],
             ctx.idx,
-            custom_inv["entity_id"],
+            post.entity_id,
             "power",
-            custom_inv["unit_of_measurement"],
-            custom_inv["friendly_name"],
+            post.unit_of_measurement,
+            post.friendly_name,
             type_var="power",
             **ctx.common_kwargs,
         )
-        cols.append("P_hybrid_inverter")
-    if num_inverters > 1:
-        cols.extend(
-            await _publish_per_inverter_sensors(
-                ctx, opt_res_latest, num_inverters, pv_inverters, curtailing
-            )
-        )
-    return cols
 
 
 async def _publish_deferrable_loads(ctx: PublishContext, opt_res_latest: pd.DataFrame) -> list[str]:
@@ -4500,10 +4903,8 @@ async def _publish_battery_data(ctx: PublishContext, opt_res_latest: pd.DataFram
     return cols
 
 
-async def _publish_grid_and_costs(ctx: PublishContext, opt_res_latest: pd.DataFrame) -> list[str]:
-    """Publish Grid Power, Costs, and Optimization Status."""
-    cols = []
-    # Grid
+async def _publish_grid(ctx: PublishContext, opt_res_latest: pd.DataFrame) -> list[str]:
+    """Publish Grid Power."""
     custom_grid = ctx.params["passed_data"]["custom_grid_forecast_id"]
     await ctx.rh.post_data(
         opt_res_latest["P_grid"],
@@ -4515,20 +4916,12 @@ async def _publish_grid_and_costs(ctx: PublishContext, opt_res_latest: pd.DataFr
         type_var="power",
         **ctx.common_kwargs,
     )
-    cols.append("P_grid")
-    # Cost Function
-    custom_cost = ctx.params["passed_data"]["custom_cost_fun_id"]
-    col_cost_fun = [i for i in opt_res_latest.columns if "cost_fun_" in i]
-    await ctx.rh.post_data(
-        opt_res_latest[col_cost_fun],
-        ctx.idx,
-        custom_cost["entity_id"],
-        "monetary",
-        custom_cost["unit_of_measurement"],
-        custom_cost["friendly_name"],
-        type_var="cost_fun",
-        **ctx.common_kwargs,
-    )
+    return ["P_grid"]
+
+
+async def _publish_status_and_costs(ctx: PublishContext, opt_res_latest: pd.DataFrame) -> list[str]:
+    """Publish the Optimization Status, the Costs and the unit prices."""
+    cols = []
     # Optim Status
     custom_status = ctx.params["passed_data"]["custom_optim_status_id"]
     if "optim_status" not in opt_res_latest:
@@ -4546,6 +4939,19 @@ async def _publish_grid_and_costs(ctx: PublishContext, opt_res_latest: pd.DataFr
         **ctx.common_kwargs,
     )
     cols.append("optim_status")
+    # Cost Function
+    custom_cost = ctx.params["passed_data"]["custom_cost_fun_id"]
+    col_cost_fun = [i for i in opt_res_latest.columns if "cost_fun_" in i]
+    await ctx.rh.post_data(
+        opt_res_latest[col_cost_fun],
+        ctx.idx,
+        custom_cost["entity_id"],
+        "monetary",
+        custom_cost["unit_of_measurement"],
+        custom_cost["friendly_name"],
+        type_var="cost_fun",
+        **ctx.common_kwargs,
+    )
     # Unit Costs
     for key, var_name in [
         ("custom_unit_load_cost_id", "unit_load_cost"),
@@ -4566,7 +4972,109 @@ async def _publish_grid_and_costs(ctx: PublishContext, opt_res_latest: pd.DataFr
     return cols
 
 
+# The order a publish of saved entities posts them in, the order _publish_data posts them:
+# by plan column (metadata.json's "name"), battery power and state of charge, grid, the
+# curtailment and hybrid inverter setpoints, deferrable loads, their command states (the
+# same column, type "categorical"), thermal loads; then status, costs and prices; then the
+# forecasts.
+_CONTROL_RANKS = (
+    (("P_batt", "SOC_opt"), None),
+    (("P_grid",), None),
+    (("P_PV_curtailment", "P_hybrid_inverter"), None),
+    (("P_deferrable",), False),
+    (("P_deferrable",), True),
+    (("predicted_temp_heater", "heating_demand_heater"), None),
+)
+_STATUS_AND_COST_TYPES = ("optim_status", "cost_fun", "unit_load_cost", "unit_prod_price")
+
+
+def _publish_rank(entity_metadata) -> int:
+    """The rank of a saved entity in a publish (metadata.json's entry for the entity): 0 to
+    5 for the control entities in _CONTROL_RANKS' order, 6 for status, costs and prices, 7
+    for the rest."""
+    if not isinstance(entity_metadata, dict):
+        return len(_CONTROL_RANKS) + 1
+    name = entity_metadata.get("name")
+    if isinstance(name, str):
+        command_state = entity_metadata.get("type_var") == "categorical"
+        for rank, (prefixes, categorical) in enumerate(_CONTROL_RANKS):
+            if name.startswith(prefixes) and categorical in (None, command_state):
+                return rank
+    if entity_metadata.get("type_var") in _STATUS_AND_COST_TYPES:
+        return len(_CONTROL_RANKS)
+    return len(_CONTROL_RANKS) + 1
+
+
+async def _read_saved_metadata(entity_path: pathlib.Path):
+    """metadata.json of the saved entities, parsed, or None when there is none. Read on
+    retrieve_hass's metadata thread (run_metadata_io), so not while post_data replaces it,
+    and as post_data writes it: text in the platform's encoding (a currency sign is not
+    UTF-8 on Windows). The file is in the private folder, which only EMHASS writes, and is
+    read as before, a link followed. One that is not a regular file (a folder, a FIFO)
+    counts as none, as before, and so does one over 16 MiB. Raises OSError or ValueError
+    for a file that cannot be read or parsed."""
+    try:
+        content = await retrieve_hass_run_metadata_io(
+            retrieve_hass_read_metadata_text,
+            entity_path / default_metadata_json,
+            False,  # nofollow: a link is followed, as before
+        )
+    except state_files.NotARegularFile:
+        return None
+    if content is None:
+        return None
+    return orjson.loads(content)
+
+
+async def _in_publish_order(entities: list[str], entity_path: pathlib.Path) -> list[str]:
+    """The saved entity files in the publish order (_publish_rank), each rank in the
+    folder's order. Without a readable metadata.json, the folder's order."""
+    try:
+        metadata = await _read_saved_metadata(entity_path)
+    except (OSError, ValueError):
+        return list(entities)
+    if not isinstance(metadata, dict):
+        return list(entities)
+    return sorted(entities, key=lambda name: _publish_rank(metadata.get(name.replace(".json", ""))))
+
+
+@contextlib.contextmanager
+def _one_publish(logger: logging.Logger):
+    """One publish: all its posts together get a bounded time
+    (retrieve_hass._PUBLISH_TOTAL_TIMEOUT), each post its own timeout. Yields the
+    publish's budget; its ``not_posted`` is final when the block ends."""
+    with retrieve_hass_publishing(logger) as publish:
+        yield publish
+
+
 async def publish_data(
+    input_data_dict: dict,
+    logger: logging.Logger,
+    save_data_to_file: bool | None = False,
+    opt_res_latest: pd.DataFrame | None = None,
+    entity_save: bool | None = False,
+    dont_post: bool | None = False,
+) -> pd.DataFrame:
+    """
+    Publish the data obtained from the optimization results.
+
+    All posts of one publish together take at most retrieve_hass._PUBLISH_TOTAL_TIMEOUT
+    seconds, the control entities first; the entities left after that are not posted
+    (not retried). The result's ``attrs["entities_not_posted"]`` is the number of entities
+    not posted or not confirmed: the posts not sent, and a post still running at the
+    deadline (Home Assistant may have received it). No Home Assistant entity carries this
+    number. The parameters are those of :func:`_publish_data`.
+    """
+    with _one_publish(logger) as publish:
+        opt_res = await _publish_data(
+            input_data_dict, logger, save_data_to_file, opt_res_latest, entity_save, dont_post
+        )
+    if opt_res is not None:
+        opt_res.attrs["entities_not_posted"] = publish.not_posted
+    return opt_res
+
+
+async def _publish_data(
     input_data_dict: dict,
     logger: logging.Logger,
     save_data_to_file: bool | None = False,
@@ -4635,14 +5143,26 @@ async def publish_data(
         common_kwargs=common_kwargs,
         logger=logger,
     )
-    # Publish Data Components
-    cols_published = []
-    cols_published.extend(await _publish_standard_forecasts(ctx, opt_res_latest))
-    cols_published.extend(await _publish_deferrable_loads(ctx, opt_res_latest))
-    cols_published.extend(await _publish_deferrable_states(ctx, opt_res_latest))
-    cols_published.extend(await _publish_thermal_loads(ctx, opt_res_latest))
-    cols_published.extend(await _publish_battery_data(ctx, opt_res_latest))
-    cols_published.extend(await _publish_grid_and_costs(ctx, opt_res_latest))
+    # Publish Data Components. The control entities first (battery, grid, the curtailment
+    # and hybrid inverter setpoints, deferrable loads and their command states, thermal
+    # loads), then status, costs and prices, then the forecasts: when Home Assistant is too
+    # slow for the whole publish, what is left out is the forecasts. _publish_rank orders
+    # saved entities the same way. The power sensors are chosen before the first post, so
+    # a plan column they lack is logged and skipped like a missing battery column.
+    power_posts = _forecast_and_setpoint_posts(ctx, opt_res_latest)
+    battery = await _publish_battery_data(ctx, opt_res_latest)
+    grid = await _publish_grid(ctx, opt_res_latest)
+    await _publish_power_posts(ctx, opt_res_latest, [p for p in power_posts if p.setpoint])
+    deferrable = await _publish_deferrable_loads(ctx, opt_res_latest)
+    deferrable_states = await _publish_deferrable_states(ctx, opt_res_latest)
+    thermal = await _publish_thermal_loads(ctx, opt_res_latest)
+    status_and_costs = await _publish_status_and_costs(ctx, opt_res_latest)
+    await _publish_power_posts(ctx, opt_res_latest, [p for p in power_posts if not p.setpoint])
+    forecasts = [post.column for post in power_posts]
+    # The summary's columns, in the order of the groups below
+    cols_published = (
+        forecasts + deferrable + deferrable_states + thermal + battery + grid + status_and_costs
+    )
     # Return Summary DataFrame
     opt_res = opt_res_latest[cols_published].loc[[opt_res_latest.index[idx_closest]]]
     opt_res.attrs["emhass_schema_version"] = EMHASS_SCHEMA_VERSION
@@ -4683,8 +5203,12 @@ async def continual_publish(
             # CancelledError is a BaseException so the broad except below would
             # not catch it anyway; this makes that intent explicit.
             raise
-        except Exception:
-            logger.exception("continual_publish cycle failed; retrying next interval")
+        except Exception as e:
+            # The type only: the error's text can quote Home Assistant's reply
+            logger.error(
+                f"continual_publish cycle failed; retrying next interval ({error_type(e)})"
+            )
+            logger.debug("continual_publish cycle failed at:\n%s", error_frames(e))
     return False
 
 
@@ -4700,28 +5224,26 @@ async def _publish_and_update_freq(input_data_dict, entity_path, logger, current
     # Guard clause: if directory is empty, do nothing
     if not entity_path_contents:
         return current_freq
-    # Loop through all saved entity files
-    for entity in entity_path_contents:
-        # Skip metadata and any in-flight atomic-write temp files: entity and
-        # metadata files are committed via a "<name>.<...>.tmp" + os.replace, and
-        # that temp file can be momentarily visible to this directory listing.
-        if entity != default_metadata_json and not entity.endswith(".tmp"):
-            await publish_json(
-                entity,
-                input_data_dict,
-                entity_path,
-                logger,
-                "continual_publish",
-            )
+    # Loop through all saved entity files, their posts together in a bounded time and the
+    # control entities first
+    with _one_publish(logger):
+        for entity in await _in_publish_order(entity_path_contents, entity_path):
+            # Skip metadata and any in-flight atomic-write temp files: entity and
+            # metadata files are committed via a "<name>.<...>.tmp" + os.replace, and
+            # that temp file can be momentarily visible to this directory listing.
+            if entity != default_metadata_json and not entity.endswith(".tmp"):
+                await publish_json(
+                    entity,
+                    input_data_dict,
+                    entity_path,
+                    logger,
+                    "continual_publish",
+                )
     # Retrieve entity metadata from file
-    metadata_file = entity_path / default_metadata_json
-    if os.path.isfile(metadata_file):
-        async with aiofiles.open(metadata_file) as file:
-            content = await file.read()
-            metadata = orjson.loads(content)
-            # Check if freq should be shorter
-            if metadata.get("lowest_time_step") is not None:
-                return pd.to_timedelta(metadata["lowest_time_step"], "minutes")
+    metadata = await _read_saved_metadata(entity_path)
+    # Check if freq should be shorter
+    if metadata is not None and metadata.get("lowest_time_step") is not None:
+        return pd.to_timedelta(metadata["lowest_time_step"], "minutes")
     return current_freq
 
 
@@ -4765,11 +5287,8 @@ async def publish_json(
 
     """
     # Retrieve entity metadata from file
-    if os.path.isfile(entity_path / default_metadata_json):
-        async with aiofiles.open(entity_path / default_metadata_json) as file:
-            content = await file.read()
-            metadata = orjson.loads(content)
-    else:
+    metadata = await _read_saved_metadata(entity_path)
+    if metadata is None:
         logger.error(f"unable to locate metadata.json in: {entity_path}")
         return False
     # Round current timecode (now)
@@ -4830,6 +5349,260 @@ def _parse_bool_arg(value: str) -> bool:
     raise argparse.ArgumentTypeError(f"Boolean value expected, got {value!r}")
 
 
+def _package_root(file: str = __file__) -> pathlib.Path | None:
+    """The root of the installed emhass package when it is installed from its source
+    tree: the folder that holds ``src/emhass`` (``/app`` in the Docker image), where the
+    default config.json is looked for. None for any other layout (a wheel in
+    site-packages, a package folder copied elsewhere) and when that folder would be the
+    file system's root: then no derived data folder is exempt."""
+    package = pathlib.Path(file).resolve().parent
+    root = package.parent.parent
+    if package.parent.name != "src" or root == root.parent:
+        return None
+    return root
+
+
+def _no_parent_step(path) -> bool:
+    """``path`` as written has no ``..`` component (a ``..`` after a link climbs from where
+    the link points, which the string does not show)."""
+    return ".." not in pathlib.PurePath(str(path)).parts
+
+
+def _real(path) -> str:
+    """``path`` as the disk resolves it, as a comparable string."""
+    return state_files._norm(os.path.realpath(str(path)))
+
+
+def _is_folder(path, folder) -> bool:
+    """``path`` names ``folder``: as written (no ``..``, the same normalised string)."""
+    return _no_parent_step(path) and state_files._norm(path) == state_files._norm(folder)
+
+
+def _is_link(path: str) -> bool:
+    """``path`` is a symbolic link or, on Windows, a junction."""
+    return os.path.islink(path) or os.path.isjunction(path)
+
+
+def _no_link_below(path, folder) -> bool:
+    """No component of ``path`` below ``folder`` (the last one included) is a link or a
+    junction. ``path`` is inside ``folder`` as a string. A link there leads somewhere else
+    on the disk and can be changed between this check and the use of the path, so it makes
+    the path count as outside here (_in_folder), and main() stops for it before that
+    matters (cli_link_refusal). The check fails closed: a component that is not there
+    (FileNotFoundError, NotADirectoryError) is no link, but one that cannot be looked at
+    (no permission, a path that is too long, a bad name) counts as a link."""
+    start = os.path.abspath(str(folder))
+    below = pathlib.PurePath(os.path.abspath(str(path))).parts[len(pathlib.PurePath(start).parts) :]
+    current = start
+    for part in below:
+        current = os.path.join(current, part)
+        try:
+            os.lstat(current)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except (OSError, ValueError):
+            return False
+        if _is_link(current):
+            return False
+    return True
+
+
+def _in_folder(path, folder) -> bool:
+    """``path`` is ``folder`` or inside it: as written (no ``..``), with no link or junction
+    below ``folder``, and on the disk."""
+    return (
+        _no_parent_step(path)
+        and state_files._within(state_files._norm(path), state_files._norm(folder))
+        and _no_link_below(path, folder)
+        and state_files._within(_real(path), _real(folder))
+    )
+
+
+def _written_inside(path, folder) -> bool:
+    """``path`` is ``folder`` or inside it once its ``..`` steps are applied (strings only)."""
+    return state_files._within(state_files._norm(path), state_files._norm(folder))
+
+
+PARENT_STEP_TEXT = (
+    "A path with '..' in it that leads into the folder DATA_PATH names or into the emhass "
+    "installation is not accepted: write the path without '..' (for --data, --config or the "
+    "data folder next to the configuration file), and run emhass again"
+)
+LINK_TEXTS = {
+    "data": (
+        "The folder --data names is not accepted: its path goes through a link or a junction "
+        "below the folder DATA_PATH names. Name the real folder, without links, and run "
+        "emhass again"
+    ),
+    "config": (
+        "The folder of the configuration file (--config, or the default configuration file) "
+        "is not accepted: its path goes through a link or a junction below the folder "
+        "DATA_PATH names. Name the real folder, without links, and run emhass again"
+    ),
+    "derived": (
+        "The data folder next to the configuration file is not accepted: it is a link or a "
+        "junction below the folder DATA_PATH names, or its path goes through one. Make it a "
+        "real folder, or name a real folder with --data, and run emhass again"
+    ),
+}
+DATA_PATH_TEXT = (
+    "DATA_PATH must be the absolute path of a folder, written without '..', and not the root "
+    "of a file system: set it to the folder EMHASS keeps its own files in ("
+    + ("for example C:\\emhass\\data\\" if os.name == "nt" else "/data/ in the Docker image")
+    + "), and run emhass again"
+)
+
+
+def cli_data_path_refusal() -> str | None:
+    """The fixed error text when DATA_PATH is set but is not the absolute path of a folder
+    written without ``..``, or is the root of a file system (a drive root on Windows): every
+    path would then count as inside it. None when it is not set or is sound."""
+    env_private = os.getenv("DATA_PATH")
+    if not env_private:
+        return None
+    path = pathlib.PurePath(env_private)
+    if not path.is_absolute() or ".." in path.parts or path == pathlib.PurePath(path.anchor):
+        return DATA_PATH_TEXT
+    return None
+
+
+def cli_parent_step_refusal(config_path, data_path) -> str | None:
+    """The fixed error text when, with DATA_PATH set, the data folder or the configuration's
+    folder is written with ``..`` and, once the ``..`` is applied, is inside the folder
+    DATA_PATH names, or the configuration's folder is the emhass installation (the folder
+    _package_root names, where the files are trusted). Such a path would count as outside
+    (the string and the disk can disagree about it), and the run could only read input,
+    so the command line stops and asks for the path without ``..``. None otherwise."""
+    env_private = os.getenv("DATA_PATH")
+    if not env_private:
+        return None
+    root = _package_root()
+    folder = pathlib.Path(config_path).parent
+    if not _no_parent_step(data_path) and _written_inside(data_path, env_private):
+        return PARENT_STEP_TEXT
+    if not _no_parent_step(folder) and (
+        _written_inside(folder, env_private)
+        or (root is not None and state_files._norm(folder) == state_files._norm(root))
+    ):
+        return PARENT_STEP_TEXT
+    return None
+
+
+def cli_link_refusal(config_path, data_path, data_given: bool = True) -> str | None:
+    """The fixed error text (one of LINK_TEXTS, naming which folder is at fault, never a
+    path) when, with DATA_PATH set, the data folder (``--data``, or the folder next to the
+    configuration file when ``data_given`` is False) or the configuration's folder is
+    inside the folder DATA_PATH names as written and a component below that folder is a
+    link or a junction (whatever it leads to, and a component that cannot be looked at
+    counts as one). Such a path can be pointed elsewhere between the check and the use, so
+    the command line stops and asks for the real folder. A path outside DATA_PATH as
+    written is not looked at here: it is read for input only (see cli_input_only), and a
+    link there that leads into DATA_PATH does not make its target input. Called after
+    cli_parent_step_refusal, so no path has ``..`` left that leads into DATA_PATH. Without
+    --data the configuration's folder is looked at first, because the derived data folder
+    is below it. None otherwise."""
+    env_private = os.getenv("DATA_PATH")
+    if not env_private:
+        return None
+    checks = [("config", pathlib.Path(config_path).parent), ("data", data_path)]
+    if data_given:
+        checks.reverse()
+    else:
+        checks[1] = ("derived", data_path)
+    for kind, path in checks:
+        if _written_inside(path, env_private) and not _no_link_below(path, env_private):
+            return LINK_TEXTS[kind]
+    return None
+
+
+def cli_private_path(data_path: pathlib.Path, data_given: bool) -> pathlib.Path:
+    """The command line's private folder: where it keeps its own files in a shared layout,
+    its data signing key, and the one folder where untagged pickles still load.
+
+    With DATA_PATH set (the Docker image sets DATA_PATH=/data/, the web server's folder),
+    the folder DATA_PATH names, whether the data folder is the --data folder or, without
+    --data, ``<config folder>/data``. A data folder outside DATA_PATH (``--data
+    /share/emhass``, or ``--config /share/config.json`` without --data) is then a shared
+    layout, read for input only; one inside it keeps its files where it is and shares the
+    web server's signing key (see cli_input_only for what counts as inside). One exception
+    keeps the image's ``docker exec ... emhass --action ...`` as it was: without --data,
+    the data folder of the installation itself (``<package root>/data``, ``/app/data`` in
+    the image, see _package_root) is its own private folder, so the command line does not
+    touch the web server's files. Only that exact folder, written without ``..`` (the
+    strings are compared, the disk is not asked); a folder below it or anywhere else under
+    the package root is not. Without DATA_PATH (a checkout or a pip install) the data folder, as before."""
+    env_private = os.getenv("DATA_PATH")
+    if not env_private:
+        return pathlib.Path(data_path)
+    root = None if data_given else _package_root()
+    if root is not None and _is_folder(data_path, root / "data"):
+        return pathlib.Path(data_path)
+    return pathlib.Path(env_private)
+
+
+def cli_input_only(data_path: pathlib.Path, private_path: pathlib.Path) -> bool:
+    """With DATA_PATH set, whether the data folder is read for input only: it is not inside
+    the folder DATA_PATH names as written, or (see _in_folder) it is written with ``..``,
+    has a link or a junction below that folder, or is not inside it on the disk. Such a
+    folder counts as outside DATA_PATH, so EMHASS keeps its own files in the DATA_PATH
+    folder. (main() never gets here with a ``..`` that leads into DATA_PATH or a link below
+    it: cli_parent_step_refusal and cli_link_refusal stop it first; as a rule here they
+    still count as outside.) False for the command line's own folder (the installation's
+    data folder, see cli_private_path) and without DATA_PATH."""
+    env_private = os.getenv("DATA_PATH")
+    if not env_private or pathlib.Path(private_path) == pathlib.Path(data_path):
+        return False
+    return not _in_folder(data_path, env_private)
+
+
+def cli_secrets_path(config_path: pathlib.Path) -> pathlib.Path | None:
+    """The secrets file the command line reads without --secrets: ``secrets_emhass.yaml``
+    next to the configuration file, as before, unless DATA_PATH is set and the
+    configuration's folder is neither inside the folder DATA_PATH names (with no link or
+    junction below it, see _in_folder; main() has stopped such a folder before this, see
+    cli_link_refusal) nor the emhass installation itself (the folder _package_root names;
+    as written without ``..``). A folder others can write, such as
+    ``/share``, could otherwise hold
+    a secrets file that sends the Home Assistant token from the environment to a server of
+    its choosing. Then the default the image uses: the file SECRETS_PATH names, else
+    ``secrets_emhass.yaml`` in the installation (``/app/secrets_emhass.yaml``), else none
+    (the secrets come from the environment: EMHASS_URL, EMHASS_KEY, SUPERVISOR_TOKEN)."""
+    folder = pathlib.Path(config_path).parent
+    derived = folder / "secrets_emhass.yaml"
+    env_private = os.getenv("DATA_PATH")
+    if not env_private:
+        return derived
+    root = _package_root()
+    if _in_folder(folder, env_private) or (root is not None and _is_folder(folder, root)):
+        return derived
+    if os.getenv("SECRETS_PATH"):
+        return pathlib.Path(os.environ["SECRETS_PATH"])
+    return root / "secrets_emhass.yaml" if root is not None else None
+
+
+SECRETS_NOT_READ_TEXT = (
+    "A secrets_emhass.yaml next to the configuration file is not read: that folder is not the "
+    "folder DATA_PATH names or one inside it, and not the emhass installation folder itself, "
+    "so what is in it (the Home Assistant URL and token, the time zone, the location) is not "
+    "used. If you trust that file, pass --secrets <path> to read it"
+)
+
+
+def _warn_on_console(logger, handler, message: str) -> None:
+    """A WARNING in the log and, when the log goes to a file only (``handler`` is a file
+    handler, from --log2file True), on the console too. When the logger fell back to a
+    console handler (the log file could not be opened) the line is already there once."""
+    logger.warning(message)
+    if isinstance(handler, logging.FileHandler):
+        console = logging.StreamHandler()
+        console.setFormatter(
+            logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+        )
+        console.handle(
+            logger.makeRecord(logger.name, logging.WARNING, __file__, 0, message, (), None)
+        )
+
+
 async def main():
     r"""Define the main command line entry function.
 
@@ -4870,7 +5643,23 @@ async def main():
         default=None,
         help="String of configuration parameters passed",
     )
-    parser.add_argument("--data", type=str, help="Define path to the Data files (.csv & .pkl)")
+    parser.add_argument(
+        "--data",
+        type=str,
+        help="Define path to the data folder (input .csv and .pkl files), by default "
+        "<config folder>/data. Without the DATA_PATH environment variable it is also "
+        "where EMHASS keeps its own files (models, results, the log, the signing key), "
+        "as before. With DATA_PATH set (the Docker image sets DATA_PATH=/data/) the "
+        "signing key is in the DATA_PATH folder, and a data folder outside it is read "
+        "for input only: EMHASS keeps its own files in the DATA_PATH folder. This holds "
+        "for --data and for <config folder>/data alike. A path inside the DATA_PATH folder "
+        "with a link or a junction below it, or with a '..' component that leads into it, "
+        "is refused with an error and exit status 2: name the real folder, without links "
+        "and without '..'. Only the data folder of the emhass installation itself (the folder "
+        "that holds src/emhass, /app in the image; a wheel install has none), as "
+        "<config folder>/data without --data (/app/data from no --config or --config "
+        "/app/config.json), keeps all its files, as before",
+    )
     parser.add_argument("--root", type=str, help="Define path emhass root")
     parser.add_argument(
         "--costfun",
@@ -4888,7 +5677,14 @@ async def main():
         "--secrets",
         type=str,
         default=None,
-        help="Define secret parameter file (secrets_emhass.yaml) path",
+        help="Define secret parameter file (secrets_emhass.yaml) path, read as given. "
+        "Without it, secrets_emhass.yaml next to the configuration file; but with "
+        "DATA_PATH set and the configuration neither in the DATA_PATH folder (or a folder "
+        "inside it) nor in the emhass installation folder itself (--config "
+        "/share/config.json), the file SECRETS_PATH "
+        "names, else secrets_emhass.yaml in the installation (/app in the image), else "
+        "none: the secrets then come from the environment (EMHASS_URL, EMHASS_KEY, "
+        "SUPERVISOR_TOKEN)",
     )
     parser.add_argument(
         "--runtimeparams",
@@ -4917,10 +5713,22 @@ async def main():
         root_path = pathlib.Path(args.root)
     else:
         root_path = utils.get_root(__file__, num_parent=1)
+    # A DATA_PATH that is not sound, a path with ".." that leads into it, or a path with a
+    # link below it: stop before anything is read or written
+    refusal = (
+        cli_data_path_refusal()
+        or cli_parent_step_refusal(config_path, data_path)
+        or cli_link_refusal(config_path, data_path, args.data is not None)
+    )
+    if refusal is not None:
+        utils.get_logger(__name__, {}, save_to_file=False)[0].error(refusal)
+        raise SystemExit(2)
+    secrets_not_derived = False
     if args.secrets is not None:
         secrets_path = pathlib.Path(args.secrets)
     else:
-        secrets_path = pathlib.Path(config_path.parent / "secrets_emhass.yaml")
+        secrets_path = cli_secrets_path(config_path)
+        secrets_not_derived = secrets_path != config_path.parent / "secrets_emhass.yaml"
 
     associations_path = root_path / "data/associations.csv"
     defaults_path = root_path / "data/config_defaults.json"
@@ -4928,11 +5736,41 @@ async def main():
     emhass_conf = {}
     emhass_conf["config_path"] = config_path
     emhass_conf["data_path"] = data_path
+    emhass_conf["private_path"] = cli_private_path(data_path, args.data is not None)
+    if cli_input_only(data_path, emhass_conf["private_path"]):
+        emhass_conf["input_only"] = True
+    state_files.register_private(emhass_conf["private_path"])
     emhass_conf["root_path"] = root_path
     emhass_conf["associations_path"] = associations_path
     emhass_conf["defaults_path"] = defaults_path
+    # A --data folder that is not the private folder is input only (state_files)
+    shared = state_files.settle_layout(emhass_conf)
     # create logger
     logger, ch = utils.get_logger(__name__, emhass_conf, save_to_file=bool(args.log2file))
+    if shared:
+        logger.info(
+            "The data folder "
+            + str(emhass_conf["input_path"])
+            + " is read for input files only: it is not inside the folder DATA_PATH names, "
+            "where EMHASS keeps its own files: " + str(emhass_conf["data_path"])
+        )
+    if secrets_not_derived:
+        not_read = (
+            "secrets_emhass.yaml is not read from the folder of the configuration file "
+            + str(config_path.parent)
+            + ", which is not the folder DATA_PATH names or one inside it, and not the emhass "
+            "installation folder itself; "
+            + (
+                "reading " + str(secrets_path)
+                if secrets_path is not None
+                else "no secrets file is read, the secrets come from the environment "
+                "(EMHASS_URL, EMHASS_KEY, SUPERVISOR_TOKEN)"
+            )
+        )
+        logger.info(not_read + ". Pass --secrets to read a secrets file of your choice")
+        if os.path.lexists(config_path.parent / "secrets_emhass.yaml"):
+            # The settings in it (URL, token, time zone, location, ...) are lost: say so
+            _warn_on_console(logger, ch, SECRETS_NOT_READ_TEXT)
 
     # Check paths
     logger.debug("config path: " + str(config_path))
@@ -4945,13 +5783,22 @@ async def main():
     if not config_path.exists():
         logger.warning("Could not find config.json file in: " + str(config_path))
         logger.warning("Try setting config file path with --config")
-    if not secrets_path.exists():
+    if secrets_path is not None and not secrets_path.exists():
         logger.warning("Could not find secrets file in: " + str(secrets_path))
         logger.warning("Try setting secrets file path with --secrets")
     if not os.path.isdir(data_path):
         logger.error("Could not find data folder in: " + str(data_path))
         logger.error("Try setting data path with --data")
         return False
+    if not os.path.isdir(emhass_conf["data_path"]):
+        # A shared layout keeps EMHASS's own files in the folder DATA_PATH names
+        logger.error("Could not find the folder DATA_PATH names: " + str(emhass_conf["data_path"]))
+        return False
+    if shared:
+        # The latest results an older version left in the data folder, taken over once
+        imported, refused = state_files.import_previous_results(emhass_conf, logger)
+        if refused:
+            state_files.warn_leftover_files(emhass_conf, logger, imported, refused)
     if not os.path.isdir(root_path):
         logger.error("Could not find emhass/src folder in: " + str(root_path))
         logger.error("Try setting emhass root path with --root")
@@ -5056,82 +5903,68 @@ async def main():
     # Perform selected action
     if args.action == "perfect-optim":
         opt_res = await perfect_forecast_optim(input_data_dict, logger, debug=args.debug)
+        action_result = opt_res
     elif args.action == "dayahead-optim":
         opt_res = await dayahead_forecast_optim(input_data_dict, logger, debug=args.debug)
+        action_result = opt_res
     elif args.action == "naive-mpc-optim":
         opt_res = await naive_mpc_optim(input_data_dict, logger, debug=args.debug)
+        action_result = opt_res
     elif args.action == "forecast-model-fit":
-        df_fit_pred, df_fit_pred_backtest, mlf = await forecast_model_fit(
-            input_data_dict, logger, debug=args.debug
-        )
+        action_result = await forecast_model_fit(input_data_dict, logger, debug=args.debug)
         opt_res = None
     elif args.action == "forecast-model-predict":
         if args.debug:
             _, _, mlf = await forecast_model_fit(input_data_dict, logger, debug=args.debug)
         else:
             mlf = None
-        df_pred = await forecast_model_predict(input_data_dict, logger, debug=args.debug, mlf=mlf)
+        action_result = await forecast_model_predict(
+            input_data_dict, logger, debug=args.debug, mlf=mlf
+        )
         opt_res = None
     elif args.action == "forecast-model-tune":
         if args.debug:
             _, _, mlf = await forecast_model_fit(input_data_dict, logger, debug=args.debug)
         else:
             mlf = None
-        df_pred_optim, mlf = await forecast_model_tune(
+        action_result = await forecast_model_tune(
             input_data_dict, logger, debug=args.debug, mlf=mlf
         )
         opt_res = None
     elif args.action == "forecast-calibration":
         await forecast_calibration(input_data_dict, logger)
         opt_res = None
+        action_result = opt_res
     elif args.action == "regressor-model-fit":
-        mlr = await regressor_model_fit(input_data_dict, logger, debug=args.debug)
+        action_result = await regressor_model_fit(input_data_dict, logger, debug=args.debug)
         opt_res = None
     elif args.action == "regressor-model-predict":
         if args.debug:
             mlr = await regressor_model_fit(input_data_dict, logger, debug=args.debug)
         else:
             mlr = None
-        prediction = await regressor_model_predict(
+        action_result = await regressor_model_predict(
             input_data_dict, logger, debug=args.debug, mlr=mlr
         )
         opt_res = None
     elif args.action == "export-influxdb-to-csv":
-        success = await export_influxdb_to_csv(input_data_dict, logger)
+        action_result = await export_influxdb_to_csv(input_data_dict, logger)
         opt_res = None
     elif args.action == "publish-data":
         opt_res = await publish_data(input_data_dict, logger)
+        action_result = opt_res
     else:
         logger.error("The passed action argument is not valid")
         logger.error(
             "Try setting --action: perfect-optim, dayahead-optim, naive-mpc-optim, forecast-model-fit, forecast-model-predict, forecast-model-tune, forecast-calibration, pv-bias-calibration, export-influxdb-to-csv or publish-data"
         )
         opt_res = None
+        action_result = opt_res
     logger.info(opt_res)
     # Flush the logger
     ch.close()
     logger.removeHandler(ch)
-    if (
-        args.action == "perfect-optim"
-        or args.action == "dayahead-optim"
-        or args.action == "naive-mpc-optim"
-        or args.action == "publish-data"
-    ):
-        return opt_res
-    elif args.action == "forecast-model-fit":
-        return df_fit_pred, df_fit_pred_backtest, mlf
-    elif args.action == "forecast-model-predict":
-        return df_pred
-    elif args.action == "regressor-model-fit":
-        return mlr
-    elif args.action == "regressor-model-predict":
-        return prediction
-    elif args.action == "export-influxdb-to-csv":
-        return success
-    elif args.action == "forecast-model-tune":
-        return df_pred_optim, mlf
-    else:
-        return opt_res
+    return action_result
 
 
 def main_sync():

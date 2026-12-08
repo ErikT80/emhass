@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.20.0-ems1 (candidate, not published)
+
+- Port fleet direction exclusivity and heat-topology minimum on-time to upstream 0.20.0.
+- Retain the upstream private state, signed models and browser guards; expose optional host and framing settings.
+- Require isolated API and storage smoke tests before any publication. Preserve the existing release for rollback.
+
 ## v0.18.10-ems1
 
 - Update the isolated test app to upstream EMHASS 0.18.10.

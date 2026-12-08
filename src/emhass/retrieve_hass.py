@@ -1,41 +1,221 @@
 import ast
 import asyncio
 import base64
+import concurrent.futures
+import contextlib
+import contextvars
 import copy
+import functools
+import locale
 import logging
+import math
 import operator
 import os
 import pathlib
 import re
+import socket
+import threading
 import time
-import uuid
+import weakref
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Self
 from urllib.parse import quote
 
-import aiofiles
 import aiohttp
 import numpy as np
 import orjson
 import pandas as pd
 
-from emhass.connection_manager import get_websocket_client
+from emhass import state_files
+from emhass.connection_manager import (
+    HASS_HISTORY_TIMEOUT,
+    HASS_REDIRECT_REFUSED,
+    HASS_TIMEOUT,
+    HASS_URL_UNSET_REFUSED,
+    HISTORY_COMPRESSION,
+    MAX_HISTORY_REPLY_BYTES,
+    MAX_SMALL_REPLY_BYTES,
+    NO_COMPRESSION,
+    PLACEHOLDER_URL_REFUSED,
+    SUPERVISOR_TOKEN_REFUSED,
+    SUPERVISOR_URLS,
+    canonical_supervisor_url,
+    get_websocket_client,
+    holds_supervisor_token,
+    is_real_token,
+    is_refused_placeholder,
+    is_supervisor_request_url,
+    is_supervisor_token_for_another_host,
+    is_token_for_placeholder,
+    is_unset_hass_url,
+    read_bounded,
+    rest_timed_out,
+)
+from emhass.connection_manager import REPLY_TOO_BIG as _REPLY_TOO_BIG
+from emhass.connection_manager import is_supervisor_url as _is_supervisor_url
 from emhass.utils import (
     data_file_path,
+    db_aiohttp_ssl,
+    db_ca_context,
+    db_ca_unusable,
+    db_flag,
+    db_tls_setting,
     is_valid_db_host,
     is_valid_db_port,
     is_valid_entity_id,
     set_df_index_freq,
+    warn_if_unverified_ssl,
 )
 
 logger = logging.getLogger(__name__)
 
-# Serializes the read-modify-write of the shared entities/metadata.json across
-# every RetrieveHass instance in this process. Concurrent publishes (e.g. the
-# day-ahead, MPC and HWC pipelines) otherwise interleave on their await points
-# and corrupt the single shared index. Module-level so it is shared by all
-# instances; binds to the running loop on first use (Python >= 3.10).
-_metadata_lock = asyncio.Lock()
+# metadata.json of the saved entities is shared by every RetrieveHass instance in this
+# process: concurrent publishes (e.g. the day-ahead, MPC and HWC pipelines) save their
+# entries in it and the publish of the saved entities reads it. Every read and every
+# read-modify-write runs on one dedicated thread (run_metadata_io), so they never
+# interleave, no event loop waits on them, and a slow disk holds that thread only, never
+# the default executor's threads that the rest of EMHASS uses (asyncio.to_thread). The
+# executor is not bound to an event loop, so callers on any loop or thread share it; a
+# child process after a fork gets a new one.
+METADATA_THREAD_NAME = "emhass-metadata"
+_metadata_executor_guard = threading.Lock()
+_metadata_executor_state: tuple[int, concurrent.futures.ThreadPoolExecutor] | None = None
+
+
+def _metadata_executor() -> concurrent.futures.ThreadPoolExecutor:
+    """The one-thread executor that reads and writes metadata.json in this process."""
+    global _metadata_executor_state
+    with _metadata_executor_guard:
+        state = _metadata_executor_state
+        if state is None or state[0] != os.getpid():
+            executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix=METADATA_THREAD_NAME
+            )
+            state = (os.getpid(), executor)
+            _metadata_executor_state = state
+        return state[1]
+
+
+def _forget_metadata_executor() -> None:
+    """In a forked child: the parent's metadata thread does not exist there."""
+    global _metadata_executor_guard, _metadata_executor_state
+    _metadata_executor_guard = threading.Lock()
+    _metadata_executor_state = None
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget_metadata_executor)
+
+
+async def run_metadata_io(func, /, *args):
+    """Run ``func(*args)``, read_metadata_text or save_metadata_entry, on the metadata
+    thread and return its result; calls run one at a time in the order they come. A
+    caller cancelled while its call waits removes it; one cancelled while its call runs
+    leaves it to finish (the file stays whole either way)."""
+    loop = asyncio.get_running_loop()
+    context = contextvars.copy_context()
+    return await loop.run_in_executor(
+        _metadata_executor(), functools.partial(context.run, func, *args)
+    )
+
+
+# metadata.json is a few KiB; a larger one is not EMHASS's
+_METADATA_MAX_BYTES = 16 << 20
+
+
+def _metadata_encoding() -> str:
+    """The platform's encoding, the one open() uses for text: metadata.json is written
+    and read in it (a currency sign is not UTF-8 on Windows)."""
+    return locale.getpreferredencoding(False)
+
+
+def read_metadata_text(metadata_path: pathlib.Path, nofollow: bool = False) -> str | None:
+    """metadata.json's text, or None when there is no file. Text in the platform's
+    encoding, as save_metadata_entry writes it. Only a regular file is read, opened
+    without blocking (a FIFO cannot hold the thread), and with ``nofollow`` not through a
+    link (state_files.read_regular_file); NotARegularFile or FileTooLarge (OSError)
+    otherwise. Blocking: run it on the metadata thread (run_metadata_io)."""
+    try:
+        content = state_files.read_regular_file(
+            metadata_path, nofollow=nofollow, max_size=_METADATA_MAX_BYTES
+        )
+    except FileNotFoundError:
+        return None
+    return content.decode(_metadata_encoding())
+
+
+def save_metadata_entry(
+    metadata_path: pathlib.Path,
+    entity_id: str,
+    entry: dict,
+    time_step: int,
+    logger: logging.Logger,
+    nofollow: bool = True,
+) -> None:
+    """Save one entity's entry in metadata.json and lower its lowest_time_step to
+    time_step if needed, committed whole (state_files.replace_whole_sync: a new temp
+    file with a random name, created exclusively without following a link, then
+    os.replace) so a reader never sees a truncated or half-written document. The file
+    read first is read as read_metadata_text reads it (with ``nofollow``, in a shared
+    layout, never through a link); one that cannot be read or parsed is set aside as
+    corrupt when it can be. A set-aside that fails (any OS error, a folder at
+    metadata_corrupt.json say) is logged and the fresh index, with the entry, is
+    still written. An index write that fails (any OS error: a folder at the name, a
+    permission error, a full or read-only disk) is logged and the call returns
+    without raising: the entity file is saved, its entry is not. Blocking: run it on
+    the metadata thread (run_metadata_io), where calls do not interleave."""
+    try:
+        content = read_metadata_text(metadata_path, nofollow)
+    except (OSError, ValueError):
+        content = ""  # not a file EMHASS wrote: handled as corrupt
+    if content is not None:
+        try:
+            metadata = orjson.loads(content)
+            if not isinstance(metadata, dict):
+                raise orjson.JSONDecodeError("not an object", "", 0)
+        except orjson.JSONDecodeError:
+            logger.error(f"Corrupted metadata file found at {metadata_path}. Creating a new one.")
+            metadata = {}
+            # Quarantine the corrupted file; tolerate it already having been moved
+            # by a concurrent process, or not being movable there (a folder at either
+            # name): the fresh index is still written when it can be.
+            corrupt_path = metadata_path.with_name("metadata_corrupt.json")
+            try:
+                os.replace(metadata_path, corrupt_path)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logger.error(
+                    "The corrupted metadata file could not be set aside as metadata_corrupt.json "
+                    "(%s)",
+                    type(exc).__name__,
+                )
+    else:
+        metadata = {}
+    # Save entity metadata, key = entity_id
+    metadata[entity_id] = entry
+    # Find lowest frequency to set for continual loop freq
+    if metadata.get("lowest_time_step") is None or metadata["lowest_time_step"] > time_step:
+        metadata["lowest_time_step"] = time_step
+    try:
+        state_files.replace_whole_sync(
+            metadata_path,
+            orjson.dumps(metadata, option=orjson.OPT_INDENT_2)
+            .decode()
+            .encode(_metadata_encoding()),
+            state_files.SHARED_MODE,
+        )
+    except OSError as exc:
+        # Any OS error (a folder at metadata.json, a permission error, a full or
+        # read-only disk): the entity file is saved, its entry is not
+        logger.error(
+            "metadata.json of the saved entities could not be written (%s): the entry of %s "
+            "is not saved in it",
+            type(exc).__name__,
+            entity_id,
+        )
+
 
 header_accept = "application/json"
 header_auth = "Bearer"
@@ -44,10 +224,235 @@ header_auth = "Bearer"
 _RECORDER_COMMIT_GRACE = pd.Timedelta(seconds=10)
 # Rounding of the timestamps Home Assistant returns for the same change.
 _TIMESTAMP_TOLERANCE = pd.Timedelta(seconds=1)
+# Each Home Assistant statistics row covers one 5-minute period (period="5minute").
+_STATISTICS_PERIOD = pd.Timedelta(minutes=5)
+# How far outside the requested period a history row or a statistics row may be dated
+# and still be used; the margin is for clocks. The rows set how many time steps EMHASS
+# builds, so a row dated in another century would otherwise make the worker allocate
+# centuries of time steps. Home Assistant stamps the state it carries into a history
+# period at the period's start; an older one keeps that state's own last_changed, so
+# the newest row dated before the period is read as the state at its start.
+_REPLY_TIME_MARGIN = pd.Timedelta(hours=1)
+# The statistics are requested per sensor in spans of this many days, so one reply stays
+# far under the WebSocket message limit however long the history (30 days of one
+# sensor's 5-minute rows are about 1.5 MB at 175 bytes a row).
+_STATISTICS_SPAN = pd.Timedelta(days=30)
+# Seconds one statistics request may take, and all of one retrieval together at most
+_STATISTICS_REQUEST_TIMEOUT = 30.0
+_STATISTICS_TOTAL_TIMEOUT = 300.0
+# Seconds all REST history requests of one retrieval may take together (each one at most
+# HASS_HISTORY_TIMEOUT, eight at a time): a Home Assistant answering every request just
+# inside its own limit would otherwise hold a retrieval for days x sensors / 8 x 120 s.
+# The limit grows with the number of requests, 30 s for each eight of them (a request
+# that takes a few seconds on a slow recorder still fits), at least 600 s and at most
+# 7200 s: see _history_total_timeout.
+_HISTORY_TOTAL_TIMEOUT = 600.0
+_HISTORY_TOTAL_PER_8 = 30.0
+_HISTORY_TOTAL_MAX = 7200.0
+# Seconds one publish (publish_data, or one round of continual_publish) may spend posting
+# to Home Assistant, each post at most HASS_TIMEOUT. A full publish is a few dozen posts
+# that a healthy Home Assistant answers in milliseconds each; 300 s is aiohttp's
+# default timeout for a whole request, and keeps a silent Home Assistant from
+# holding one publish for an hour (60 posts x 60 s).
+_PUBLISH_TOTAL_TIMEOUT = 300.0
+# A post is not started with less than this many seconds of the publish left.
+_MIN_POST_TIME = 1.0
 hass_url = "http://supervisor/core/api"
 sensor_prefix = "sensor."
-# The forms of the Supervisor proxy URL the code accepts (compared without a trailing slash).
-_SUPERVISOR_URLS = frozenset({hass_url, "https://supervisor/core/api"})
+
+NO_NUMERIC_STATE = (
+    "None of the recorded states of {var} in the requested days is a number (a unit written "
+    "into the state, say), so its history is not used. The sensor's state must be a plain "
+    "number."
+)
+
+STATISTICS_TIMED_OUT = (
+    "Home Assistant did not answer the statistics requests in time (at most {each:.0f} s "
+    "each and {total:.0f} s for all {count} of them)."
+)
+
+UNUSABLE_HISTORY = (
+    "Home Assistant's history reply for {var} is not in the shape EMHASS reads (a list of "
+    "states, each with a state and a last_changed time), so it is not used."
+)
+
+HISTORY_TIMED_OUT = (
+    "Home Assistant did not answer all history requests in time (at most {total:.0f} s "
+    "for all {count} of them), so the history is not used."
+)
+
+# The count is of posts not sent, and of the post cut at the deadline, which Home Assistant
+# may have received but did not confirm.
+PUBLISH_TIMED_OUT = (
+    "Posting to Home Assistant took longer than {total:g} s in all for this publish, so "
+    "{count} entities were not posted or not confirmed. They are not retried: the next "
+    "publish posts every entity again, the battery and grid first."
+)
+
+
+def _history_total_timeout(requests: int) -> float:
+    """Seconds all ``requests`` REST history requests of one retrieval may take together:
+    min(max(600, ceil(requests / 8) x 30), 7200)."""
+    grown = math.ceil(requests / 8) * _HISTORY_TOTAL_PER_8
+    return min(max(_HISTORY_TOTAL_TIMEOUT, grown), _HISTORY_TOTAL_MAX)
+
+
+class _PublishBudget:
+    """The time one publish has left for its posts, and how many were not posted."""
+
+    def __init__(self, budget: float) -> None:
+        self.budget = budget
+        self.deadline = time.monotonic() + budget
+        self.not_posted = 0
+
+
+# The publish in progress in this task (contextvars: an action's publish and a
+# continual_publish round on the same RetrieveHass run in their own tasks and do not see
+# each other's). None: each post has only its own timeout.
+_publish_in_progress: contextvars.ContextVar[_PublishBudget | None] = contextvars.ContextVar(
+    "emhass_publish_in_progress", default=None
+)
+
+
+@contextlib.contextmanager
+def publishing(logger: logging.Logger, budget: float | None = None):
+    """One publish: all its posts to Home Assistant together may take at most ``budget``
+    seconds (_PUBLISH_TOTAL_TIMEOUT by default); the posts left after that are not sent,
+    and one warning gives their number. Yields the _PublishBudget (its ``not_posted``).
+    Inside a publish already in progress, that one goes on (no second budget)."""
+    current = _publish_in_progress.get()
+    if current is not None:
+        yield current
+        return
+    state = _PublishBudget(_PUBLISH_TOTAL_TIMEOUT if budget is None else budget)
+    token = _publish_in_progress.set(state)
+    try:
+        yield state
+    finally:
+        _publish_in_progress.reset(token)
+        if state.not_posted:
+            logger.warning(PUBLISH_TIMED_OUT.format(total=state.budget, count=state.not_posted))
+
+
+def _is_redirect(status: int) -> bool:
+    """True for an HTTP status that asks the client to go elsewhere (not 304, which
+    answers a conditional request and names no other place)."""
+    return 300 <= status < 400 and status != 304
+
+
+def _state_as_float(value) -> float:
+    """A recorded state as a finite float, or NaN when it is not one."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return np.nan
+    return number if np.isfinite(number) else np.nan
+
+
+def _numeric_states(states: pd.Series) -> pd.Series:
+    """Recorded states as floats: unknown, unavailable, empty, any other text that is not
+    a number, and an infinite value all become NaN (no reading)."""
+    states = states.replace(["unknown", "unavailable", ""], np.nan)
+    try:
+        values = states.astype(float)
+    except (TypeError, ValueError, OverflowError):
+        # One state that is not a number (a text an integration wrote, say) must not fail
+        # the whole history: only that row is left without a reading.
+        return states.map(_state_as_float).astype(float)
+    return values.where(np.isfinite(values))
+
+
+def _reply_too_big(what: str, limit: int) -> str:
+    return _REPLY_TOO_BIG.format(what=what, limit=limit // 2**20)
+
+
+def _loggable_state(value) -> str:
+    """A recorded state for a log line: the number it holds, never the server's text."""
+    number = _state_as_float(value)
+    return f"{number!r}" if np.isfinite(number) else "a value that is not a finite number"
+
+
+# What a history row keeps: the two fields EMHASS reads.
+_SCALAR_TYPES = (str, int, float)
+# An ISO 8601 time with an offset is at most about 35 characters
+_MAX_TIME_TEXT = 64
+# Home Assistant keeps a state of at most 255 characters
+_MAX_STATE_TEXT = 255
+# Kept in place of a state that cannot be a reading: a list or an object, or a text
+# longer than Home Assistant stores. It counts as a text state (no number).
+_NOT_A_STATE = "not a state"
+
+
+class _HistoryRows:
+    """One sensor's history reply for one day as two lists, the state and the
+    last_changed text of each row, in Home Assistant's order.
+
+    Iterating gives each row as a {"state", "last_changed"} dict, as the parsed reply had.
+    """
+
+    __slots__ = ("changed", "states")
+
+    def __init__(self, states: list, changed: list):
+        self.states = states
+        self.changed = changed
+
+    def __len__(self) -> int:
+        return len(self.states)
+
+    def __iter__(self):
+        for state, changed in zip(self.states, self.changed, strict=True):
+            yield {"state": state, "last_changed": changed}
+
+
+def _kept_state(state):
+    """A recorded state as it is kept: None (null) stays no reading, a number or a text
+    of at most _MAX_STATE_TEXT characters stays as it is, anything else is text."""
+    if state is None:
+        return None
+    if isinstance(state, str):
+        return state if len(state) <= _MAX_STATE_TEXT else _NOT_A_STATE
+    return state if isinstance(state, _SCALAR_TYPES) else _NOT_A_STATE
+
+
+def _compact_history_rows(rows: list) -> _HistoryRows:
+    """The two fields EMHASS reads of each row; the rest of the parsed reply (attributes,
+    any other keys, the row dicts themselves) can be released."""
+    return _HistoryRows(
+        [_kept_state(row["state"]) for row in rows], [row["last_changed"] for row in rows]
+    )
+
+
+def _history_columns(data) -> tuple[list, list]:
+    """(states, last_changed texts) of a history reply: _HistoryRows or a list of rows."""
+    if isinstance(data, _HistoryRows):
+        return data.states, data.changed
+    return [row["state"] for row in data], [row["last_changed"] for row in data]
+
+
+def _history_day_text(day: pd.Timestamp) -> str:
+    """The start of the period the history URL asks for, as the URL writes it."""
+    return day.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _is_history_shape(rows) -> bool:
+    """True when ``rows`` is a list of state dicts, each with a state and a last_changed
+    text no longer than a time is."""
+    return isinstance(rows, list) and all(
+        isinstance(row, dict)
+        and "state" in row
+        and isinstance(row.get("last_changed"), str)
+        and len(row["last_changed"]) <= _MAX_TIME_TEXT
+        for row in rows
+    )
+
+
+def _uses_supervisor_api(url: str | None) -> bool:
+    """True when ``url`` is the Supervisor proxy URL.
+
+    Any case, surrounding spaces or a trailing slash count. An unset or ``"empty"`` URL does
+    not: callers that default it to the Supervisor do that first.
+    """
+    return canonical_supervisor_url(url) == hass_url
 
 
 def _influx_string(value) -> str:
@@ -79,21 +484,125 @@ def _upstream_error(exc: BaseException) -> str:
     """
     code = getattr(exc, "status", None) or getattr(exc, "code", None)
     text = type(exc).__name__ + (f" (HTTP {code})" if isinstance(code, int) else "")
-    if type(exc).__name__ == "TooManyRedirects":
-        return text + (
-            ": the server answered with a redirect, which EMHASS does not follow "
-            "(check the host, port and SSL settings)"
-        )
     message = str(exc).lower()
     reason = next((known for known in _KNOWN_DB_ERRORS if known in message), None)
     return text + (f": {reason}" if reason else "")
 
 
-def _is_supervisor_url(url: str | None) -> bool:
-    """True when ``url`` is the Supervisor proxy, or unset (which means the Supervisor)."""
-    if url is None or not str(url).strip() or str(url).strip() == "empty":
+def _unreachable(exc: BaseException) -> bool:
+    """True when ``exc`` means no HTTP reply came back: no such name, refused, reset,
+    timed out or a failed TLS handshake."""
+    if isinstance(exc, (aiohttp.ClientConnectionError, ConnectionError, TimeoutError)):
         return True
-    return str(url).strip().rstrip("/").lower() in _SUPERVISOR_URLS
+    try:
+        import requests
+    except ImportError:
+        return False
+    return isinstance(
+        exc,
+        (
+            requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout,
+            # A reply cut off part way
+            requests.exceptions.ChunkedEncodingError,
+            requests.exceptions.ContentDecodingError,
+        ),
+    )
+
+
+# 4xx replies that say "not now" rather than "never": a request timeout (from a proxy),
+# too early, too many requests (InfluxDB Cloud's rate limit, a rate-limiting proxy)
+_TRANSIENT_4XX = frozenset({408, 425, 429})
+
+
+def _refused_query(exc: BaseException) -> bool:
+    """True when ``exc`` is a 4xx reply: the server answered and refuses the query. A
+    5xx, a 408, 425 or 429 (the query was not run this time), an error inside a 200
+    (InfluxDB's query timeout comes so, with no status) or a reply that is not JSON is
+    not: the query may have found something had it run."""
+    status = _http_status(exc)
+    return status is not None and 400 <= status < 500 and status not in _TRANSIENT_4XX
+
+
+def _could_not_connect(exc: BaseException) -> bool:
+    """True when a request to the InfluxDB server failed before it was connected: no such
+    name, refused, a connect timeout, a failed TLS handshake or a proxy that would not
+    connect. A read timeout, a reset or a reply cut off part way is not: the server
+    answered the connection, and the next query may still get through."""
+    try:
+        import requests
+        from urllib3.exceptions import MaxRetryError
+    except ImportError:
+        return False
+    if isinstance(
+        exc,
+        (
+            requests.exceptions.ConnectTimeout,
+            requests.exceptions.SSLError,
+            requests.exceptions.ProxyError,
+        ),
+    ):
+        return True
+    # requests' adapter, with no retries, raises a failure to connect as a
+    # ConnectionError of urllib3's MaxRetryError; a reset on a connection it already had
+    # comes as a ConnectionError of a ProtocolError
+    return isinstance(exc, requests.exceptions.ConnectionError) and any(
+        isinstance(arg, MaxRetryError) for arg in exc.args
+    )
+
+
+# The cause of a database failure, for the operator: the error's type and its own text,
+# which can hold the server's URL or reply. It goes to this logger only, never to the
+# logger an action was given. The web server writes the action log, which a caller can
+# read, from app.logger alone (it does not propagate), and this is not a child of it.
+db_detail_logger = logging.getLogger("emhass.database")
+
+
+def _printable(value, limit: int = 300) -> str:
+    """``value`` as text for db_detail_logger: control characters escaped, so a server's
+    reply cannot start a line of its own on the console, and at most ``limit`` characters."""
+    try:
+        text = str(value)
+    except Exception:  # noqa: BLE001 - only for a log line
+        text = "?"
+    return repr(text)[1:-1][:limit]
+
+
+def _http_status(exc: BaseException) -> int | None:
+    """The HTTP status a database client error carries, if any."""
+    code = getattr(exc, "status", None) or getattr(exc, "code", None)
+    return code if isinstance(code, int) else None
+
+
+def _unexpected_reply(server: str) -> str:
+    return f"unexpected reply from the configured {server} server"
+
+
+def _db_error(exc: BaseException, server: str, level: int = logging.WARNING) -> str:
+    """A database failure in fixed words for the action log; the cause goes to
+    ``db_detail_logger`` at ``level``.
+
+    Every failure to reach the server reads the same, and so does every reply but a
+    401 or 403: which one it was would tell a caller who chose the host whether, and
+    what, answers there.
+    """
+    db_detail_logger.log(
+        level, "%s read failed: %s: %s", server, type(exc).__name__, _printable(exc)
+    )
+    if _unreachable(exc):
+        return f"could not reach the configured {server} server"
+    if _http_status(exc) in (401, 403):
+        return _upstream_error(exc)
+    return _unexpected_reply(server)
+
+
+def _names_the_supervisor(url: str | None) -> bool:
+    """True only when ``url`` is the Supervisor proxy URL itself, not when it is unset.
+
+    build_secrets writes that URL out for the add-on, so an unset URL here is not the
+    add-on, and outside it "supervisor" is whatever the local DNS answers.
+    """
+    return str(url or "").strip().rstrip("/").lower() in SUPERVISOR_URLS
 
 
 # When a var_list entry is an arithmetic expression, every entity it references is
@@ -126,6 +635,288 @@ VM_DEFAULT_METRIC_REGEX = ".+_value"
 # A PromQL label name. Unlike a label value it cannot be quoted, so
 # ``victoriametrics_entity_label`` is checked against this before it enters a selector.
 VM_LABEL_NAME_PATTERN = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*")
+
+# Limits on reading the databases, so a server that accepts a connection and never
+# answers cannot hold a read open. Constants, not settings. InfluxDB: (connect, read)
+# seconds for each request, one attempt per request, and a limit on the whole read
+# (the ping, measurement discovery and every query).
+INFLUXDB_TIMEOUT_S = (5, 60)
+INFLUXDB_RETRIES = 1
+INFLUXDB_READ_DEADLINE_S = 300
+# The action waits this much longer than the deadline before it gives up on the read,
+# shuts its connections and returns; then up to this long for the thread to end, so
+# that what it logs stays with this action.
+INFLUXDB_DEADLINE_MARGIN_S = 5
+INFLUXDB_CUT_GRACE_S = 2
+# InfluxDB reads run on threads of their own: one stuck on a slow server cannot take
+# the threads asyncio.to_thread uses for everything else. A read waits here when all are
+# busy, and its action's wait (deadline plus margin) starts when it is submitted.
+_influx_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="emhass-influxdb")
+VM_CLIENT_TIMEOUT = aiohttp.ClientTimeout(total=60, connect=10, sock_read=30)
+
+
+class _InfluxDeadlineExceeded(TimeoutError):
+    """The whole InfluxDB read took longer than INFLUXDB_READ_DEADLINE_S, or was cut."""
+
+
+class _InfluxReadStopped(Exception):
+    """The InfluxDB server could not be reached: the rest of the read is not tried."""
+
+
+# Either ends the whole read, not just the query it was raised in
+_INFLUX_READ_ENDED = (_InfluxDeadlineExceeded, _InfluxReadStopped)
+
+
+class _DbCaUnusable(Exception):
+    """The CA bundle a *_verify_ssl setting names was not loaded: no request is made."""
+
+
+_logged_once: set[str] = set()
+
+
+def _log_once(topic: str, message: str) -> None:
+    """Log ``message`` on db_detail_logger at ERROR, once per process."""
+    if topic not in _logged_once:
+        _logged_once.add(topic)
+        db_detail_logger.error(message)
+
+
+def _influx_session(seconds: float):
+    """A requests session that refuses redirects and keeps every request inside a deadline
+    ``seconds`` after its first request (the ping, so loading the client does not count):
+    no request starts after it, none may wait past it.
+
+    The read timeout applies to each wait for data, so a server sending a byte at a time
+    could still hold a request open past the deadline: ``cut()`` shuts every connection
+    the session opened, from any thread, and a read in progress fails at once. That holds
+    for TLS and for connections through a proxy (HTTP_PROXY and the like) as well.
+    """
+    import requests
+
+    # A duplicate of the socket of each connection the session has open: the TLS wrap
+    # takes over the socket urllib3 returns (its descriptor becomes -1), but a duplicate
+    # still reaches the same connection, so shutting it ends a TLS read or handshake too.
+    # One per urllib3 connection object. When the connection closes, or opens a new
+    # socket in place, its duplicate is closed as soon as the socket it stands for is:
+    # http.client closes a connection whose reply ends it (Connection: close) before
+    # that reply's body is read, so the duplicate is kept, and cut() still reaches the
+    # body, until then. That is checked at the next connection and at the session's
+    # close. So the server sees each connection end soon after urllib3 drops it, and no
+    # more duplicates are open than connections are in use. Shut and closed only with
+    # ``lock`` held.
+    opened = []
+    # (duplicate, weak reference to the socket it stands for) of a closed connection
+    # whose socket a reply was still being read from
+    released = []
+    lock = threading.Lock()
+    cut_off = threading.Event()
+    deadline = []
+
+    def _shut(sock) -> str | None:
+        """Shut ``sock`` (``lock`` held); the error's name when it could not be."""
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError as exc:
+            # Normal for a connection the server or urllib3 already closed
+            return type(exc).__name__
+        return None
+
+    def _not_shut(errors):
+        for name in filter(None, errors):
+            db_detail_logger.debug("InfluxDB connection not shut: %s", name)
+
+    def _still_open(ref) -> bool:
+        live = ref() if ref is not None else None
+        if live is None:
+            return False
+        try:
+            return live.fileno() != -1
+        except Exception:  # noqa: BLE001 - one that cannot say is kept, see _release
+            return True
+
+    def _drop(duplicate):
+        """Close ``duplicate`` and stop tracking it (``lock`` held)."""
+        if duplicate in opened:
+            opened.remove(duplicate)
+        duplicate.close()
+
+    def _release(connection, live):
+        """The duplicate of ``connection``, whose socket ``live`` was, is no longer its
+        own: closed now, or once ``live`` is closed (``lock`` held)."""
+        duplicate = connection.__dict__.pop("_emhass_dup", None)
+        if duplicate is None:
+            return
+        if live is None:
+            _drop(duplicate)
+            return
+        try:
+            ref = weakref.ref(live)
+        except TypeError:
+            # Cannot tell when that socket closes: the duplicate is kept until the
+            # session closes, so a reply still being read can still be cut
+            released.append((duplicate, None))
+            return
+        if _still_open(ref):
+            released.append((duplicate, ref))
+        else:
+            _drop(duplicate)
+
+    def _prune():
+        """Close the duplicates whose socket has closed since (``lock`` held)."""
+        for item in list(released):
+            if item[1] is not None and not _still_open(item[1]):
+                released.remove(item)
+                _drop(item[0])
+
+    def _tracked_connection(connection_class):
+        class _Tracked(connection_class):
+            def _new_conn(self):
+                # urllib3 reconnects in place: the socket this connection had before
+                # is no longer its own
+                previous = self.__dict__.get("sock")
+                sock = super()._new_conn()
+                with lock:
+                    _release(self, previous)
+                    _prune()
+                try:
+                    duplicate = sock.dup()
+                except Exception:  # noqa: BLE001 - a SOCKS socket may raise anything
+                    _log_once(
+                        "dup",
+                        "An InfluxDB connection cannot be duplicated, so a read on it "
+                        "cannot be cut at its deadline",
+                    )
+                    return sock
+                error = None
+                with lock:
+                    self._emhass_dup = duplicate
+                    opened.append(duplicate)
+                    if cut_off.is_set():
+                        error = _shut(duplicate)
+                _not_shut([error])
+                return sock
+
+            def close(self):
+                live = self.__dict__.get("sock")
+                try:
+                    super().close()
+                finally:
+                    with lock:
+                        _release(self, live)
+                        _prune()
+
+        return _Tracked
+
+    # Pool classes that record their connections, each derived from the class a pool
+    # manager already uses (a proxy or SOCKS manager has its own)
+    tracked_pools = {}
+
+    def _tracked_pool(pool_class):
+        if pool_class in tracked_pools.values():
+            return pool_class
+        if pool_class not in tracked_pools:
+            tracked_pools[pool_class] = type(
+                pool_class.__name__,
+                (pool_class,),
+                {"ConnectionCls": _tracked_connection(pool_class.ConnectionCls)},
+            )
+        return tracked_pools[pool_class]
+
+    def _track(manager):
+        classes = getattr(manager, "pool_classes_by_scheme", None)
+        if isinstance(classes, dict):
+            manager.pool_classes_by_scheme = {
+                scheme: _tracked_pool(pool_class) for scheme, pool_class in classes.items()
+            }
+        else:
+            _log_once(
+                "pools",
+                "This version of urllib3 has no pool_classes_by_scheme, so a stuck "
+                "InfluxDB read cannot be cut at its deadline",
+            )
+        return manager
+
+    class _Session(requests.Session):
+        def request(self, *args, **kwargs):
+            if not deadline:
+                deadline.append(time.monotonic() + seconds)
+            remaining = deadline[0] - time.monotonic()
+            if remaining <= 0 or cut_off.is_set():
+                raise _InfluxDeadlineExceeded()
+            connect, read = kwargs.get("timeout") or INFLUXDB_TIMEOUT_S
+            kwargs["timeout"] = (min(connect, remaining), min(read, remaining))
+            try:
+                return super().request(*args, **kwargs)
+            except requests.exceptions.RequestException as exc:
+                # A request that failed because the read was cut, or because its wait
+                # was the time left to the deadline, ends the whole read: it is not
+                # one query the server could not answer
+                if (
+                    cut_off.is_set()
+                    or time.monotonic() >= deadline[0]
+                    or (
+                        isinstance(exc, requests.exceptions.ConnectTimeout) and remaining <= connect
+                    )
+                    or (isinstance(exc, requests.exceptions.ReadTimeout) and remaining <= read)
+                ):
+                    raise _InfluxDeadlineExceeded() from exc
+                raise
+
+        def mount(self, prefix, adapter):
+            # Every adapter, the InfluxDB client's own included, opens its connections
+            # through pools that record them for cut(), directly or through a proxy
+            # manager, which requests builds only when a proxy is first used
+            super().mount(prefix, adapter)
+            if hasattr(adapter, "poolmanager"):
+                _track(adapter.poolmanager)
+            proxy_manager_for = getattr(adapter, "proxy_manager_for", None)
+            if proxy_manager_for is not None:
+                adapter.proxy_manager_for = lambda *a, **k: _track(proxy_manager_for(*a, **k))
+
+        def was_cut(self) -> bool:
+            return cut_off.is_set()
+
+        def cut(self):
+            with lock:
+                cut_off.set()
+                errors = [_shut(sock) for sock in opened]
+            _not_shut(errors)
+
+        def close(self):
+            super().close()
+            with lock:
+                for sock in opened:
+                    sock.close()
+                opened.clear()
+                released.clear()
+
+    session = _Session()
+    # A redirect raises instead of being followed: the configured server must
+    # not be able to send EMHASS, with its login, to an address of its choosing.
+    session.max_redirects = 0
+    return session
+
+
+# Threads running an InfluxDB read that its action no longer waits for
+_abandoned_reads: set[int] = set()
+_abandoned_lock = threading.Lock()
+
+
+class _AbandonedReadFilter(logging.Filter):
+    """On an action's logger: a line from an InfluxDB read the action stopped waiting for
+    goes to db_detail_logger instead. In the action log it would land among the lines of
+    a later action, which can fail that action's log check."""
+
+    def filter(self, record):
+        # Not on db_detail_logger itself, should it be an action's logger: the line
+        # would come back here
+        if record.thread not in _abandoned_reads or record.name == db_detail_logger.name:
+            return True
+        db_detail_logger.log(record.levelno, "After its action returned: %s", record.getMessage())
+        return False
+
+
+_abandoned_read_filter = _AbandonedReadFilter()
 
 
 class RetrieveHass:
@@ -182,16 +973,12 @@ class RetrieveHass:
         self.hass_url = hass_url
         self.long_lived_token = long_lived_token
         # The Supervisor token is only for the Supervisor proxy. Never send it to another host.
-        supervisor_token = os.getenv("SUPERVISOR_TOKEN", "")
-        if (
-            supervisor_token
-            and long_lived_token == supervisor_token
-            and not _is_supervisor_url(hass_url)
-        ):
-            logger.error(
-                "The Supervisor token is set as the token for a Home Assistant URL that is not "
-                "the Supervisor. It will not be sent. Set a long-lived access token for that URL."
-            )
+        if is_supervisor_token_for_another_host(hass_url, long_lived_token):
+            logger.error(SUPERVISOR_TOKEN_REFUSED)
+            self.long_lived_token = ""
+        # The example hass_url is not anyone's Home Assistant. Never send it a token.
+        if is_token_for_placeholder(hass_url, self.long_lived_token):
+            logger.error(PLACEHOLDER_URL_REFUSED)
             self.long_lived_token = ""
         if isinstance(freq, int | float | str):
             self.freq = pd.Timedelta(minutes=int(freq))
@@ -200,6 +987,13 @@ class RetrieveHass:
         self.time_zone = time_zone
         # Buckets of the last REST retrieval where the sensor was unavailable or unknown
         self.unavailable_buckets: dict[str, pd.DatetimeIndex] = {}
+        # Per sensor, the last real recorded state and the number of real readings
+        # of each bucket, and the buckets holding an unavailable/unknown row, of the
+        # last REST retrieval made with record_staleness=True (battery
+        # identification, #1073). Empty otherwise.
+        self.bucket_last_state: dict[str, pd.Series] = {}
+        self.bucket_row_count: dict[str, pd.Series] = {}
+        self.marker_buckets: dict[str, pd.DatetimeIndex] = {}
         if (params is None) or (params == "null"):
             self.params = {}
         elif type(params) is dict:
@@ -225,8 +1019,11 @@ class RetrieveHass:
         self.ssl_verify = None
         ssl_no_verify = False
         if self.params:
+            # The configuration keeps it in retrieve_hass_conf (associations.csv)
+            if self.params.get("retrieve_hass_conf", {}).get("ssl_no_verify") is True:
+                ssl_no_verify = True
             # Check root params
-            if self.params.get("ssl_no_verify", False):
+            elif self.params.get("ssl_no_verify", False):
                 ssl_no_verify = True
             # Check passed_data (runtime parameters)
             elif "passed_data" in self.params and self.params["passed_data"].get(
@@ -243,7 +1040,9 @@ class RetrieveHass:
         else:
             self.logger.debug("Websocket integration disabled, using Home Assistant API")
         # Initialize InfluxDB configuration
-        self.use_influxdb = self.params.get("retrieve_hass_conf", {}).get("use_influxdb", False)
+        # use_* is on only when it is the boolean True (see db_flag); the SSL settings are
+        # off only when they are False (see db_tls_setting)
+        self.use_influxdb = db_flag(self.params.get("retrieve_hass_conf", {}), "use_influxdb")
         if self.use_influxdb:
             influx_conf = self.params.get("retrieve_hass_conf", {})
             self.influxdb_host = influx_conf.get("influxdb_host", "localhost")
@@ -253,8 +1052,12 @@ class RetrieveHass:
             self.influxdb_database = influx_conf.get("influxdb_database", "homeassistant")
             self.influxdb_measurement = influx_conf.get("influxdb_measurement", "W")
             self.influxdb_retention_policy = influx_conf.get("influxdb_retention_policy", "autogen")
-            self.influxdb_use_ssl = influx_conf.get("influxdb_use_ssl", False)
-            self.influxdb_verify_ssl = influx_conf.get("influxdb_verify_ssl", False)
+            self.influxdb_use_ssl = db_tls_setting(influx_conf, "influxdb_use_ssl")
+            # True, False or the path of a CA bundle file or folder, which requests takes
+            # as it is. It is loaded on the read's own thread (see _init_influx_client),
+            # not here on the event loop; one that cannot be loaded stops the read before
+            # anything is sent (as for VictoriaMetrics and the thermal reader)
+            self.influxdb_verify_ssl = db_tls_setting(influx_conf, "influxdb_verify_ssl")
             if not is_valid_db_host(self.influxdb_host) or not is_valid_db_port(self.influxdb_port):
                 # A path or query in the host or port would send the stored login, and
                 # the request, somewhere other than the database server
@@ -265,14 +1068,15 @@ class RetrieveHass:
                 )
                 self.use_influxdb = False
         if self.use_influxdb:
+            warn_if_unverified_ssl(influx_conf, "influxdb", "InfluxDB")
             self.logger.info(
                 f"InfluxDB integration enabled: {self.influxdb_host}:{self.influxdb_port}/{self.influxdb_database}"
             )
         else:
             self.logger.debug("InfluxDB integration disabled, using Home Assistant API")
         # Initialize VictoriaMetrics configuration (PromQL/MetricsQL over HTTP, no client lib)
-        self.use_victoriametrics = self.params.get("retrieve_hass_conf", {}).get(
-            "use_victoriametrics", False
+        self.use_victoriametrics = db_flag(
+            self.params.get("retrieve_hass_conf", {}), "use_victoriametrics"
         )
         if self.use_victoriametrics:
             vm_conf = self.params.get("retrieve_hass_conf", {})
@@ -295,8 +1099,8 @@ class RetrieveHass:
                     "matching on the entity_id and domain labels instead"
                 )
                 self.victoriametrics_entity_label = ""
-            self.victoriametrics_use_ssl = vm_conf.get("victoriametrics_use_ssl", False)
-            self.victoriametrics_verify_ssl = vm_conf.get("victoriametrics_verify_ssl", False)
+            self.victoriametrics_use_ssl = db_tls_setting(vm_conf, "victoriametrics_use_ssl")
+            self.victoriametrics_verify_ssl = db_tls_setting(vm_conf, "victoriametrics_verify_ssl")
             if not is_valid_db_host(self.victoriametrics_host) or not is_valid_db_port(
                 self.victoriametrics_port
             ):
@@ -307,6 +1111,7 @@ class RetrieveHass:
                 )
                 self.use_victoriametrics = False
         if self.use_victoriametrics:
+            warn_if_unverified_ssl(vm_conf, "victoriametrics", "VictoriaMetrics")
             if self.use_influxdb:
                 self.logger.warning(
                     "Both use_influxdb and use_victoriametrics are enabled, InfluxDB takes precedence"
@@ -320,6 +1125,37 @@ class RetrieveHass:
         self._session: aiohttp.ClientSession | None = None
         self._session_lock = asyncio.Lock()
 
+    @staticmethod
+    def _post_timeout() -> aiohttp.ClientTimeout | None:
+        """The timeout of the next post: HASS_TIMEOUT, cut to what is left of the publish
+        in progress (publishing), or None when less than _MIN_POST_TIME is left: the post
+        is not sent and counts as not posted."""
+        publish = _publish_in_progress.get()
+        if publish is None:
+            return HASS_TIMEOUT
+        left = publish.deadline - time.monotonic()
+        if left < _MIN_POST_TIME:
+            publish.not_posted += 1
+            return None
+        if left >= HASS_TIMEOUT.total:
+            return HASS_TIMEOUT
+        return aiohttp.ClientTimeout(
+            total=left, sock_connect=HASS_TIMEOUT.sock_connect, sock_read=HASS_TIMEOUT.sock_read
+        )
+
+    @staticmethod
+    def _cut_by_the_publish(timeout: aiohttp.ClientTimeout) -> bool:
+        """True when ``timeout``, a post's timeout that ran out, was cut to what was left of
+        the publish in progress and that time is used up: the publish's limit, not the
+        post's own (a read gap, say), so the post counts as not posted."""
+        publish = _publish_in_progress.get()
+        if publish is None or timeout is HASS_TIMEOUT:
+            return False
+        if time.monotonic() < publish.deadline - _MIN_POST_TIME:
+            return False
+        publish.not_posted += 1
+        return True
+
     async def _get_session(self) -> aiohttp.ClientSession:
         """
         Get or create a persistent aiohttp session for HTTP requests.
@@ -332,7 +1168,7 @@ class RetrieveHass:
         async with self._session_lock:
             if self._session is None or self._session.closed:
                 connector = aiohttp.TCPConnector(force_close=True)
-                self._session = aiohttp.ClientSession(connector=connector)
+                self._session = aiohttp.ClientSession(connector=connector, timeout=HASS_TIMEOUT)
             return self._session
 
     async def close(self) -> None:
@@ -367,8 +1203,10 @@ class RetrieveHass:
         # Resolve the token: if empty, fall back to SUPERVISOR_TOKEN env var (injected by HA addon supervisor)
         token = self.long_lived_token
         if not token or token == "empty":
-            # Only the Supervisor proxy may receive the Supervisor token.
-            token = os.getenv("SUPERVISOR_TOKEN", "") if _is_supervisor_url(self.hass_url) else ""
+            # Only the Supervisor proxy, named as such, may receive the Supervisor token.
+            token = (
+                os.getenv("SUPERVISOR_TOKEN", "") if _names_the_supervisor(self.hass_url) else ""
+            )
             if token:
                 self.logger.debug(
                     "Using SUPERVISOR_TOKEN from environment for HA config retrieval."
@@ -376,8 +1214,18 @@ class RetrieveHass:
 
         # Resolve the URL: if empty, use the default supervisor URL
         url_to_use = self.hass_url
-        if not url_to_use or url_to_use == "empty":
+        if is_unset_hass_url(url_to_use):
             url_to_use = hass_url  # default: http://supervisor/core/api
+            # No URL means the Supervisor, which only takes the Supervisor token. Any other
+            # token is not sent there (outside the add-on, "supervisor" is whatever answers).
+            if token and str(token).strip() != os.getenv("SUPERVISOR_TOKEN", "").strip():
+                if is_real_token(token):
+                    self.logger.error(HASS_URL_UNSET_REFUSED)
+                else:
+                    self.logger.info(
+                        "No Home Assistant URL set. Using only local configuration file."
+                    )
+                return True
 
         # If we still have no token after checking env, skip HA config retrieval
         if not token:
@@ -396,12 +1244,13 @@ class RetrieveHass:
         headers = {
             "Authorization": header_auth + " " + token,
             "content-type": header_accept,
+            **NO_COMPRESSION,
         }
 
         # Construct the URL (incorporating the PR's helpful checks)
         # The Supervisor API sometimes uses a different path structure
-        if url_to_use == hass_url:
-            url = url_to_use + "/config"
+        if _uses_supervisor_api(url_to_use):
+            url = hass_url + "/config"
         else:
             # Helpful check for users who forget the trailing slash
             if not url_to_use.endswith("/"):
@@ -414,18 +1263,46 @@ class RetrieveHass:
         # Attempt the connection using persistent session for connection reuse
         try:
             session = await self._get_session()
-            async with session.get(url, headers=headers, ssl=self.ssl_verify) as response:
+            # A redirect is not followed: the token goes to the configured host only
+            async with session.get(
+                url,
+                headers=headers,
+                ssl=self.ssl_verify,
+                allow_redirects=False,
+                timeout=HASS_TIMEOUT,
+            ) as response:
+                if _is_redirect(response.status):
+                    self.logger.error(HASS_REDIRECT_REFUSED)
+                    return False
                 # Check for HTTP errors (404, 401, 500) before trying to parse JSON
                 response.raise_for_status()
-                data = await response.read()
-                self.ha_config = orjson.loads(data)
+                limit = MAX_SMALL_REPLY_BYTES
+                data = await read_bounded(response, limit)
+                if data is None:
+                    self.logger.error(_reply_too_big("configuration", limit))
+                    return False
+                config = orjson.loads(data)
+                if not isinstance(config, dict):
+                    self.logger.error(
+                        "Home Assistant's configuration reply is not a JSON object, so it "
+                        "is not used."
+                    )
+                    return False
+                self.ha_config = config
                 return True
 
-        except Exception as e:
-            # Granular Error Logging
-            # We log the specific error 'e' so the user knows if it's a Timeout, Connection Refused, or 401 Auth error
+        except TimeoutError:
             self.logger.error(f"Unable to obtain configuration from Home Assistant at: {url}")
-            self.logger.error(f"Error details: {e}")
+            self.logger.error(rest_timed_out("the configuration request", HASS_TIMEOUT))
+            return False
+        except Exception as e:
+            # The error's type, and the HTTP status for an HTTP error, so the user knows
+            # if it's a Timeout, Connection Refused, or 401 Auth error. Not its text: the
+            # reason phrase and any message come from the server.
+            status = getattr(e, "status", None)
+            detail = f", HTTP {status}" if isinstance(status, int) else ""
+            self.logger.error(f"Unable to obtain configuration from Home Assistant at: {url}")
+            self.logger.error(f"Error details: {type(e).__name__}{detail}")
 
             # Helpful hint for Add-on users without confusing Docker users
             if "supervisor" in self.hass_url:
@@ -435,19 +1312,31 @@ class RetrieveHass:
 
             return False
 
-    async def get_ha_config_websocket(self) -> dict[str, Any]:
-        """Get Home Assistant configuration."""
+    async def get_ha_config_websocket(self) -> dict[str, Any] | bool:
+        """Get Home Assistant configuration.
+
+        :return: The configuration, or False when it could not be read (no answer in \
+            time, a closed connection, an error reply or a reply that is not an object).
+        """
         try:
             self._client = await get_websocket_client(
                 self.hass_url, self.long_lived_token, self.logger
             )
-            self.ha_config = await self._client.get_config()
-            return self.ha_config
+            config = await self._client.get_config()
         except Exception as e:
+            # The type only: a close reason or an error reply's text can quote the server
             self.logger.error(
-                f"EMHASS was unable to obtain configuration data from Home Assistant through websocket: {e}"
+                "EMHASS was unable to obtain configuration data from Home Assistant "
+                f"through websocket: {type(e).__name__}"
             )
-            raise
+            return False
+        if not isinstance(config, dict):
+            self.logger.error(
+                "Home Assistant's configuration reply is not a JSON object, so it is not used."
+            )
+            return False
+        self.ha_config = config
+        return self.ha_config
 
     async def get_data(
         self,
@@ -458,6 +1347,8 @@ class RetrieveHass:
         test_url: str | None = "empty",
         keep_partial_days: bool = False,
         hold_unchanged_tail: bool = False,
+        record_staleness: bool = False,
+        keep_websocket_gaps: bool = False,
     ) -> None:
         r"""
         Retrieve the actual data from hass.
@@ -470,7 +1361,8 @@ class RetrieveHass:
             For example: ['sensor.home_load', 'sensor.home_pv']
         :type var_list: list
         :param minimal_response: Retrieve a minimal response using the hass \
-            restful API, defaults to False
+            restful API (the history is always requested without attributes), \
+            defaults to False
         :type minimal_response: bool, optional
         :param significant_changes_only: Retrieve significant changes only \
             using the hass restful API, defaults to False
@@ -496,12 +1388,36 @@ class RetrieveHass:
             verification cannot be established. It also records the unavailable \
             buckets in ``unavailable_buckets``; other calls do not. Defaults to False
         :type hold_unchanged_tail: bool, optional
+        :param record_staleness: Only applies to the REST API path, including \
+            when a websocket-configured retrieval falls back to REST. When True, \
+            also records, per sensor, the last real recorded state of each bucket \
+            in ``bucket_last_state`` (NaN where the bucket has none; the state row \
+            Home Assistant adds at the start of each requested day does not count), \
+            the number of real readings in each bucket in ``bucket_row_count`` and \
+            the buckets holding an unavailable or unknown row in \
+            ``marker_buckets``, all limited to the buckets ``df_final`` holds. \
+            ``df_final`` is the same either way. Used by battery \
+            self-identification to hold short silences at the last recorded state. \
+            All three attributes are emptied at the start of every call. Defaults to False
+        :type record_staleness: bool, optional
+        :param keep_websocket_gaps: Only applies to the websocket path. When True, \
+            a time step with no statistics for a variable stays NaN instead of \
+            being filled with the last value, so a stretch without data shows up \
+            as a gap, as it does on REST. Used by battery self-identification \
+            only; every other caller, including those that set keep_partial_days, \
+            gets the forward-filled frame. Defaults to False
+        :type keep_websocket_gaps: bool, optional
         :return: The DataFrame populated with the retrieved data from hass
         :rtype: pandas.DataFrame
         """
+        # Only a REST retrieval asked to record them fills these (battery
+        # identification), so no other call can see a previous call's values.
+        self.bucket_last_state = {}
+        self.bucket_row_count = {}
+        self.marker_buckets = {}
         # Use InfluxDB if configured (Prioritize over WebSocket/REST for history)
         if self.use_influxdb:
-            return self.get_data_influxdb(days_list, var_list)
+            return await self._get_data_influxdb_off_loop(days_list, var_list)
 
         # Use VictoriaMetrics if configured (same role as InfluxDB: long history for ML)
         if self.use_victoriametrics:
@@ -509,7 +1425,9 @@ class RetrieveHass:
 
         # Use WebSockets if configured, otherwise use Home Assistant REST API
         if self.use_websocket:
-            success = await self.get_data_websocket(days_list, var_list)
+            success = await self.get_data_websocket(
+                days_list, var_list, keep_websocket_gaps=keep_websocket_gaps
+            )
             if not success:
                 self.logger.warning("WebSocket data retrieval failed, falling back to REST API")
                 # Fall back to REST API if websocket fails
@@ -521,6 +1439,7 @@ class RetrieveHass:
                     test_url,
                     keep_partial_days=keep_partial_days,
                     hold_unchanged_tail=hold_unchanged_tail,
+                    record_staleness=record_staleness,
                 )
             return success
 
@@ -533,6 +1452,7 @@ class RetrieveHass:
             test_url,
             keep_partial_days=keep_partial_days,
             hold_unchanged_tail=hold_unchanged_tail,
+            record_staleness=record_staleness,
         )
 
     def _build_history_url(
@@ -547,10 +1467,10 @@ class RetrieveHass:
         if test_url != "empty":
             return test_url
         # Format the date with a strict 'Z' suffix instead of '+00:00'
-        day_str = day.strftime("%Y-%m-%dT%H:%M:%SZ")
+        day_str = _history_day_text(day)
         # Check if using supervisor API or Core API
-        if self.hass_url == hass_url:
-            base_url = f"{self.hass_url}/history/period/{day_str}"
+        if _uses_supervisor_api(self.hass_url):
+            base_url = f"{hass_url}/history/period/{day_str}"
         else:
             # Ensure trailing slash for Core API
             if self.hass_url[-1] != "/":
@@ -561,8 +1481,13 @@ class RetrieveHass:
             base_url = f"{self.hass_url}api/history/period/{day_str}"
         # Encoded, so a sensor name cannot add query parameters of its own
         url = f"{base_url}?filter_entity_id={quote(str(var), safe='')}"
+        # Always without attributes: EMHASS reads only each row's state and last_changed
+        # (about 175 bytes a row instead of the full state object with every attribute).
+        # A minimal response only when a caller asks for one: with it Home
+        # Assistant may leave out rows that repeat the previous state.
+        url += "&no_attributes"
         if minimal_response:
-            url += "&minimal_response"  # Note: fixed to & if query params exist, but ? is fine if it's the only one. Actually, filter_entity_id uses ?, so we MUST use & here.
+            url += "&minimal_response"
         if significant_changes_only:
             url += "&significant_changes_only"
         return url
@@ -578,8 +1503,17 @@ class RetrieveHass:
     ) -> list | bool:
         """Helper to execute the HTTP request and return the raw JSON list."""
         try:
-            async with session.get(url, headers=headers, ssl=self.ssl_verify) as response:
+            async with session.get(
+                url,
+                headers=headers,
+                ssl=self.ssl_verify,
+                allow_redirects=False,
+                timeout=HASS_HISTORY_TIMEOUT,
+            ) as response:
                 # Catch specific HTTP errors before trying to parse the JSON
+                if _is_redirect(response.status):
+                    self.logger.error(HASS_REDIRECT_REFUSED)
+                    return False
                 if response.status == 400:
                     self.logger.error(f"Home Assistant returned 400 Bad Request. URL: {url}")
                     return False
@@ -594,17 +1528,37 @@ class RetrieveHass:
                     )
                     return False
                 # If status is 200 OK, proceed to read and parse
-                data = await response.read()
+                limit = MAX_HISTORY_REPLY_BYTES
+                data = await read_bounded(response, limit)
+                if data is None:
+                    self.logger.error(_reply_too_big(f"history of {var}", limit))
+                    return False
                 data_list = orjson.loads(data)
+                data = None
+        except TimeoutError:
+            # Before ClientError: aiohttp's socket timeouts are both. A fixed text, and
+            # not the add-on hint below, which is about the URL and the token.
+            self.logger.error(
+                rest_timed_out(
+                    f"the history request for {var} on {day.date()}", HASS_HISTORY_TIMEOUT
+                )
+            )
+            return False
+        # The error's type only: its text can quote what the server sent
         except aiohttp.ClientError as e:
-            self.logger.error(f"Network error connecting to Home Assistant: {e}")
+            self.logger.error(f"Network error connecting to Home Assistant: {type(e).__name__}")
             self.logger.error("If using addon, try setting url and token to 'empty'")
             return False
         except Exception as e:
-            self.logger.error(f"Unexpected error retrieving data from Home Assistant: {e}")
+            self.logger.error(
+                f"Unexpected error retrieving data from Home Assistant: {type(e).__name__}"
+            )
+            return False
+        if not isinstance(data_list, list):
+            self.logger.error(UNUSABLE_HISTORY.format(var=var))
             return False
         try:
-            return data_list[0]
+            rows = data_list[0]
         except IndexError:
             if is_first_day:
                 self.logger.debug(
@@ -617,6 +1571,12 @@ class RetrieveHass:
                     f"No history data for sensor: {var} on day: {day.date()}. Skipping this day."
                 )
             return None
+        if not _is_history_shape(rows):
+            self.logger.error(UNUSABLE_HISTORY.format(var=var))
+            return False
+        # Only the fields EMHASS reads are kept while the other replies come in, as two
+        # lists: the rest of the parsed reply is released here.
+        return _compact_history_rows(rows)
 
     def _process_history_dataframe(
         self,
@@ -627,12 +1587,26 @@ class RetrieveHass:
         is_last_day: bool,
         hold_unchanged_tail: bool = False,
         unavailable: list | None = None,
+        staleness: list | None = None,
+        bucket_rows: list | None = None,
+        state_counts: dict | None = None,
     ) -> pd.DataFrame | None:
         """Helper to convert raw data to a resampled DataFrame.
 
+        ``state_counts`` adds up, per sensor, [states that are text (or not finite),
+        states that are numbers].
+
         ``unavailable`` collects the buckets where the sensor was unavailable or unknown.
+        ``staleness`` collects the (last real state per bucket, real readings per
+        bucket, marker buckets) triple described for ``record_staleness`` in
+        :meth:`get_data`. ``bucket_rows`` collects the (sum, number of numeric rows)
+        pair per bucket, to merge a bucket that holds rows from two days.
         """
-        df_raw = pd.DataFrame.from_dict(data)
+        # Only the two columns read below: a frame of every key the rows carry would have
+        # one column per distinct key, rows x keys cells for a reply of distinct keys.
+        states_in, changed_in = _history_columns(data)
+        df_raw = pd.DataFrame({"state": states_in, "last_changed": changed_in})
+        states_in = changed_in = None
         # Check for empty DataFrame
         if len(df_raw) == 0:
             if is_first_day:
@@ -653,19 +1627,67 @@ class RetrieveHass:
                 f"This is less than expected count: {expected_count} (freq: {self.freq})"
             )
         # Process and Resample
-        df_tp = (
-            df_raw.copy()[["state"]]
-            .replace(["unknown", "unavailable", ""], np.nan)
-            .astype(float)
-            .rename(columns={"state": var})
+        # In UTC (a time without an offset is read as UTC): days answered with different
+        # offsets are joined into one index below, and so may rows of one reply.
+        changed = pd.DatetimeIndex(
+            pd.to_datetime(df_raw["last_changed"], format="ISO8601", utc=True)
         )
-        df_tp.set_index(pd.to_datetime(df_raw["last_changed"], format="ISO8601"), inplace=True)
+        # Only rows of the requested day: the rows' span sets how many buckets the
+        # resample below builds, for this day and for every day after it is joined.
+        # The day as the request URL names it (its wall time read as UTC).
+        day_start = pd.Timestamp(_history_day_text(day))
+        before = np.asarray(changed < day_start)
+        early = np.asarray(changed < day_start - _REPLY_TIME_MARGIN)
+        in_day = ~early & np.asarray(
+            changed <= day_start + pd.Timedelta(days=1) + _REPLY_TIME_MARGIN
+        )
+        if before.any() and not np.asarray(changed == day_start).any():
+            # The state carried into the day, as an older Home Assistant dates it (its own
+            # last_changed, hours or months before): it is the state at the day's start,
+            # so the newest row before the start is kept there, first in the reply as
+            # Home Assistant puts its carried state (record_staleness reads it so). A
+            # reply that already has a row at the day's start does not need it.
+            carried = np.flatnonzero(before)[changed[before].argmax()]
+            in_day[carried] = True
+            stamps = changed.to_series(index=range(len(changed)))
+            stamps.iloc[carried] = day_start
+            order = np.r_[carried, np.delete(np.arange(len(changed)), carried)]
+            changed = pd.DatetimeIndex(stamps.iloc[order])
+            df_raw, in_day = df_raw.iloc[order].reset_index(drop=True), in_day[order]
+        if not in_day.all():
+            self.logger.warning(
+                f"Left out {int((~in_day).sum())} of {len(df_raw)} history rows of {var} "
+                f"for {day_start.date()}: they are dated outside the requested day."
+            )
+            df_raw, changed = df_raw[in_day], changed[in_day]
+            if len(df_raw) == 0:
+                return None
+        values = _numeric_states(df_raw["state"])
+        if state_counts is not None:
+            # Rows whose state is neither a finite number nor a marker of no reading
+            no_reading = df_raw["state"].isna() | df_raw["state"].isin(
+                ["unknown", "unavailable", ""]
+            )
+            counts = state_counts.setdefault(var, [0, 0])
+            counts[0] += int((values.isna() & ~no_reading).sum())
+            counts[1] += int(values.notna().sum())
+        df_tp = pd.DataFrame({var: values.to_numpy()}, index=changed)
         states = df_tp[var].sort_index()
         last_state = states.iloc[-1]
-        df_tp = df_tp.resample(self.freq).mean()
+        raw_states = df_tp[var] if staleness is not None else None
+        # Every day on one grid anchored on the epoch. With a step that divides a day
+        # these are the buckets from each day's own midnight; with one that does not,
+        # the bucket across midnight gets rows from both days and is merged later.
+        resampler = df_tp.resample(self.freq, origin="epoch")
+        if bucket_rows is not None:
+            bucket_rows.append((resampler[var].sum(), resampler[var].count()))
+        df_tp = resampler.mean()
+        if staleness is not None:
+            staleness.append(self._staleness_buckets(raw_states, states, df_tp.index, day))
         tail = self._tail_buckets(df_tp.index[-1], day, is_last_day)
         if unavailable is not None:
-            day_end = self._as_utc(day) + pd.Timedelta(days=1) - self.freq
+            # The bucket holding the day's last instant, which may end after midnight
+            day_end = (self._as_utc(day) + pd.Timedelta(days=1)).ceil(self.freq) - self.freq
             after = (
                 tail
                 if is_last_day
@@ -693,11 +1715,13 @@ class RetrieveHass:
 
         Home Assistant only returns a row per recorded state change, so nothing is
         recorded after a sensor's last change. Data not belonging to the period
-        containing now has no tail.
+        containing now has no tail. The day's first bucket can start before its
+        midnight when the time step does not divide a day.
         """
         day = self._as_utc(day)
         last_bucket = pd.Timestamp.now(tz="UTC").floor(self.freq)
-        if not (is_last_day and day <= last_seen < last_bucket < day + pd.Timedelta(days=1)):
+        in_day = day < last_seen + self.freq and last_bucket < day + pd.Timedelta(days=1)
+        if not (is_last_day and in_day and last_seen < last_bucket):
             return pd.DatetimeIndex([], tz="UTC")
         return pd.date_range(last_seen + self.freq, last_bucket, freq=self.freq)
 
@@ -711,10 +1735,50 @@ class RetrieveHass:
         after its last row) when the last recorded state is unavailable. Buckets that
         have a numeric reading of their own are observed and not listed.
         """
-        last_unavailable = states.isna().resample(self.freq).last().astype("boolean")
+        last_unavailable = (
+            states.isna().resample(self.freq, origin="epoch").last().astype("boolean")
+        )
         carried = last_unavailable.ffill().fillna(False).to_numpy(dtype=bool)
         buckets = resampled.index[resampled.isna().to_numpy() & carried]
         return buckets.append(after) if pd.isna(states.iloc[-1]) else buckets
+
+    def _staleness_buckets(
+        self,
+        raw_states: pd.Series,
+        states: pd.Series,
+        buckets: pd.DatetimeIndex,
+        day: pd.Timestamp,
+    ) -> tuple[pd.Series, pd.Series, pd.DatetimeIndex]:
+        """Last real recorded state and number of real readings per bucket, and the
+        buckets with a marker row.
+
+        ``raw_states`` is in Home Assistant's row order. Its first row, when stamped
+        exactly at the requested day start, is the state Home Assistant carries into
+        the period rather than a reading taken then, so it is no real observation and
+        is left out of the last states and the counts (its marker, if any, still
+        counts). Buckets with no real numeric state are NaN, with a count of 0. Rows
+        sharing a timestamp (an attribute-only update) count as one reading.
+        """
+        real = raw_states
+        if len(raw_states) and self._as_utc(raw_states.index[0]) == self._as_utc(day):
+            real = raw_states.iloc[1:]
+        real = real.dropna().sort_index(kind="stable")
+        if real.empty:
+            last = pd.Series(np.nan, index=buckets, name=states.name)
+            count = pd.Series(0, index=buckets, name=states.name, dtype="int64")
+        else:
+            last = real.resample(self.freq, origin=buckets[0]).last().reindex(buckets)
+            readings = pd.Series(1, index=real.index.unique(), name=states.name, dtype="int64")
+            count = (
+                readings.resample(self.freq, origin=buckets[0])
+                .sum()
+                .reindex(buckets, fill_value=0)
+                .astype("int64")
+            )
+        has_marker = (
+            states.isna().resample(self.freq, origin="epoch").sum().reindex(buckets, fill_value=0)
+        )
+        return last, count, buckets[has_marker.to_numpy() > 0]
 
     async def _fetch_live_state(
         self, session: aiohttp.ClientSession, entity_id: str, headers: dict
@@ -726,22 +1790,44 @@ class RetrieveHass:
                 f"{entity_id} is not a plain entity id; its freshness cannot be verified."
             )
             return None
-        if self.hass_url == hass_url:  # Supervisor API
-            url = f"{self.hass_url}/states/{entity_id}"
+        if _uses_supervisor_api(self.hass_url):
+            url = f"{hass_url}/states/{entity_id}"
         else:
             url = f"{self.hass_url.rstrip('/')}/api/states/{entity_id}"
         try:
-            async with session.get(url, headers=headers, ssl=self.ssl_verify) as response:
+            # Uncompressed, as every call but the history (``headers`` are the history's)
+            async with session.get(
+                url,
+                headers={**headers, **NO_COMPRESSION},
+                ssl=self.ssl_verify,
+                allow_redirects=False,
+                timeout=HASS_TIMEOUT,
+            ) as response:
+                if _is_redirect(response.status):
+                    self.logger.error(HASS_REDIRECT_REFUSED)
+                    return None
                 if response.status != 200:
                     self.logger.error(
                         f"Home Assistant returned HTTP {response.status} for the live state of "
                         f"{entity_id}; its freshness cannot be verified."
                     )
                     return None
-                live = await response.json()
-        except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+                limit = MAX_SMALL_REPLY_BYTES
+                body = await read_bounded(response, limit)
+                if body is None:
+                    self.logger.error(_reply_too_big(f"live state of {entity_id}", limit))
+                    return None
+                # orjson: nesting deeper than 1024 is a decode error, not a RecursionError
+                live = orjson.loads(body)
+        except TimeoutError:
             self.logger.error(
-                f"Could not read the live state of {entity_id} to verify its freshness: {exc}"
+                rest_timed_out(f"the live state request for {entity_id}", HASS_TIMEOUT)
+            )
+            return None
+        except (aiohttp.ClientError, ValueError) as exc:
+            self.logger.error(
+                f"Could not read the live state of {entity_id} to verify its freshness: "
+                f"{type(exc).__name__}"
             )
             return None
         return live if isinstance(live, dict) else None
@@ -779,7 +1865,7 @@ class RetrieveHass:
             value = float(live["state"])
             reported = pd.Timestamp(live["last_reported"])
             changed = pd.Timestamp(live["last_changed"])
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             value = reported = changed = None
         if value is None or not np.isfinite(value) or pd.isna(reported) or pd.isna(changed):
             self.logger.error(
@@ -800,12 +1886,13 @@ class RetrieveHass:
             recorded_at, recorded_state = last_recorded
             try:
                 same_value = bool(np.isclose(float(recorded_state), value, rtol=1e-9, atol=1e-9))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 same_value = False
             if not same_value or changed - recorded_at > _TIMESTAMP_TOLERANCE:
                 self.logger.error(
                     f"The Home Assistant history of {var} ends at {recorded_at} with "
-                    f"{recorded_state!r}, but the sensor changed at {changed} to {value}: the "
+                    f"{_loggable_state(recorded_state)}, but the sensor changed at {changed} "
+                    f"to {value}: the "
                     "recorder has not stored that change. The load history is rejected."
                 )
                 return False
@@ -824,6 +1911,31 @@ class RetrieveHass:
                     latest = (at, row["state"])
         return latest
 
+    def _merge_straddling_buckets(self, bucket_rows_by_var: dict[str, list]) -> None:
+        """Merge the two halves of each bucket that holds rows from two days.
+
+        With a time step that does not divide a day, the bucket across midnight is
+        resampled once from each day's rows, so ``df_final`` holds it twice. Each
+        sensor's value there becomes the mean of all the bucket's numeric rows. A
+        bucket listed as unavailable from one day's side is dropped from the list
+        when the other day has a reading in it.
+        """
+        duplicated = self.df_final.index.duplicated()
+        if duplicated.any():
+            straddling = self.df_final.index[duplicated].unique()
+            merged = self.df_final[~duplicated].copy()
+            for var, parts in bucket_rows_by_var.items():
+                sums = pd.concat([total for total, _ in parts])
+                counts = pd.concat([rows for _, rows in parts])
+                sums = sums[sums.index.isin(straddling)].groupby(level=0).sum()
+                counts = counts[counts.index.isin(straddling)].groupby(level=0).sum()
+                merged.loc[counts.index, var] = sums / counts.where(counts > 0)
+            self.df_final = merged
+        for var, buckets in list(self.unavailable_buckets.items()):
+            if var in self.df_final.columns:
+                observed = self.df_final[var].reindex(buckets).notna().to_numpy()
+                self.unavailable_buckets[var] = buckets[~observed]
+
     async def _get_data_rest_api(
         self,
         days_list: pd.date_range,
@@ -833,34 +1945,58 @@ class RetrieveHass:
         test_url: str | None = "empty",
         keep_partial_days: bool = False,
         hold_unchanged_tail: bool = False,
+        record_staleness: bool = False,
     ) -> None:
         """Internal method to handle REST API data retrieval."""
         self.logger.info("Retrieve hass get data method initiated...")
+        # The history requests go to test_url when one is given, and the live-state check
+        # still goes to hass_url: the Supervisor token needs both on the Supervisor proxy.
+        to_supervisor = _is_supervisor_url(self.hass_url)
+        if test_url is not None and test_url != "empty":
+            to_supervisor = to_supervisor and is_supervisor_request_url(test_url)
         # Resolve the token to use for authentication.
         # If long_lived_token is empty or not set, fall back to the SUPERVISOR_TOKEN
         # environment variable injected by Home Assistant when running as an addon.
         token = self.long_lived_token
+        if token and token != "empty" and not to_supervisor and holds_supervisor_token(token):
+            self.logger.error(SUPERVISOR_TOKEN_REFUSED)
+            return False
         if not token or token == "empty":
-            # Only the Supervisor proxy may receive the Supervisor token.
-            token = os.getenv("SUPERVISOR_TOKEN", "") if _is_supervisor_url(self.hass_url) else ""
+            # Only the Supervisor proxy, named as such, may receive the Supervisor token.
+            use_supervisor_token = to_supervisor and _names_the_supervisor(self.hass_url)
+            token = os.getenv("SUPERVISOR_TOKEN", "") if use_supervisor_token else ""
             if token:
                 self.logger.debug(
                     "Using SUPERVISOR_TOKEN from environment for REST API authentication."
                 )
             else:
                 self.logger.error(
-                    "No valid authentication token found. Set a long_lived_token or run as a HA addon."
+                    "No valid authentication token found. Set a long-lived access token for "
+                    "this Home Assistant URL (add-on option long_lived_token, the secrets file "
+                    "or --key). The add-on's Supervisor token is only used with the Supervisor URL."
                 )
                 return False
+        # The history is asked for gzip compressed (about ten times fewer bytes on the
+        # network), and read_bounded counts its size once decompressed. The live-state
+        # check below replaces it with NO_COMPRESSION.
         headers = {
             "Authorization": header_auth + " " + token,
             "content-type": header_accept,
+            **HISTORY_COMPRESSION,
         }
         var_list = [var for var in var_list if var != ""]
         self.df_final = pd.DataFrame()
         self.unavailable_buckets = {}
+        self.bucket_last_state = {}
+        self.bucket_row_count = {}
+        self.marker_buckets = {}
+        # Per sensor, the kept days' (last real state, readings, marker buckets);
+        # only collected when record_staleness is on.
+        staleness_by_var: dict[str, list] = {}
 
         days_skipped = 0
+        # Per sensor: [text states, numeric states] of the rows used
+        state_counts: dict[str, list[int]] = {}
         # Concurrent fetch: run all (day, var) HTTP requests in parallel, bounded
         # by a Semaphore so we don't hammer Home Assistant's recorder. The
         # post-fetch processing (resampling + per-day concat) is then done
@@ -882,13 +2018,18 @@ class RetrieveHass:
         # The instant the history is read: a change after the running bucket it starts in
         # is never counted as missing, however long the retrieval takes.
         observed_at = pd.Timestamp.now(tz="UTC")
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(timeout=HASS_HISTORY_TIMEOUT) as session:
             tasks = [
                 _fetch_one(day_idx, day, var)
                 for day_idx, day in enumerate(days_list)
                 for var in var_list
             ]
-            fetched = await asyncio.gather(*tasks)
+            total = _history_total_timeout(len(tasks))
+            try:
+                fetched = await asyncio.wait_for(asyncio.gather(*tasks), timeout=total)
+            except TimeoutError:
+                self.logger.error(HISTORY_TIMED_OUT.format(total=total, count=len(tasks)))
+                return False
 
             # Map (day_idx, var) -> data; fail-fast on any False sentinel.
             results: dict[tuple[int, str], Any] = {}
@@ -902,17 +2043,24 @@ class RetrieveHass:
                 # recorder that missed a change, so require live evidence for each sensor.
                 for var in var_list:
                     live = await self._fetch_live_state(session, var, headers)
-                    if not self._live_state_is_fresh(
-                        var,
-                        live,
-                        self._last_recorded_row(results, len(days_list), var),
-                        observed_at,
-                    ):
+                    try:
+                        last_recorded = self._last_recorded_row(results, len(days_list), var)
+                    except (TypeError, ValueError):
+                        self.logger.error(UNUSABLE_HISTORY.format(var=var))
+                        return False
+                    if not self._live_state_is_fresh(var, live, last_recorded, observed_at):
                         return False
 
             partial_days = 0
+            # With a step that does not divide a day, the bucket across each midnight
+            # holds rows from both days: keep each kept day's per-bucket sums and row
+            # counts so the two halves can be merged once every day is in.
+            straddles = pd.Timedelta(days=1) % self.freq != pd.Timedelta(0)
+            bucket_rows_by_var: dict[str, list] = {}
             for day_idx, day in enumerate(days_list):
                 day_frames = []
+                day_staleness = {}
+                day_bucket_rows = {}
                 skip_day = False
                 missing_var = False
                 for var in var_list:
@@ -921,16 +2069,31 @@ class RetrieveHass:
                     df_resampled = None
                     # Outages are only tracked for the ML opt-in; other callers skip the work.
                     unavailable: list | None = [] if hold_unchanged_tail else None
+                    staleness: list | None = [] if record_staleness else None
+                    bucket_rows: list | None = [] if straddles else None
                     if data is not None:
-                        df_resampled = self._process_history_dataframe(
-                            data,
-                            var,
-                            day,
-                            is_first_day=(day_idx == 0),
-                            is_last_day=(day_idx == len(days_list) - 1),
-                            hold_unchanged_tail=hold_unchanged_tail,
-                            unavailable=unavailable,
-                        )
+                        try:
+                            df_resampled = self._process_history_dataframe(
+                                data,
+                                var,
+                                day,
+                                is_first_day=(day_idx == 0),
+                                is_last_day=(day_idx == len(days_list) - 1),
+                                hold_unchanged_tail=hold_unchanged_tail,
+                                unavailable=unavailable,
+                                staleness=staleness,
+                                bucket_rows=bucket_rows,
+                                state_counts=state_counts,
+                            )
+                        except (KeyError, TypeError, ValueError):
+                            # A last_changed that is not a time, say: the reply is not
+                            # Home Assistant's, so the retrieval fails as for an HTTP error.
+                            self.logger.error(UNUSABLE_HISTORY.format(var=var))
+                            return False
+                    if staleness:
+                        day_staleness[var] = staleness[0]
+                    if bucket_rows:
+                        day_bucket_rows[var] = bucket_rows[0]
                     if unavailable:
                         self.unavailable_buckets[var] = self.unavailable_buckets.get(
                             var, pd.DatetimeIndex([], tz="UTC")
@@ -952,6 +2115,10 @@ class RetrieveHass:
                     continue
                 if keep_partial_days and missing_var:
                     partial_days += 1
+                for var, aux in day_staleness.items():
+                    staleness_by_var.setdefault(var, []).append(aux)
+                for var, rows in day_bucket_rows.items():
+                    bucket_rows_by_var.setdefault(var, []).append(rows)
                 # Merge the day's per-variable frames on their real resampled
                 # indices; a variable missing for this day (kept mode) is just
                 # absent from the day's frame, and the cross-day concat below
@@ -959,6 +2126,16 @@ class RetrieveHass:
                 # forcing a synthetic index.
                 df_day = pd.concat(day_frames, axis=1) if day_frames else pd.DataFrame()
                 self.df_final = pd.concat([self.df_final, df_day], axis=0)
+        for var, (text, numeric) in state_counts.items():
+            if text:
+                # Counts only: the states themselves come from the server
+                self.logger.warning(
+                    f"{text} of {text + numeric} recorded states of {var} are not numbers; "
+                    "they are read as missing values, like unavailable."
+                )
+                if not numeric:
+                    self.logger.error(NO_NUMERIC_STATE.format(var=var))
+                    return False
         if days_skipped > 0:
             self.logger.warning(
                 f"Skipped {days_skipped} of {len(days_list)} days due to missing history data"
@@ -975,7 +2152,16 @@ class RetrieveHass:
             )
             return False
 
+        if straddles:
+            self._merge_straddling_buckets(bucket_rows_by_var)
         # Final Cleanup
+        if self.df_final.index.nunique() < 2:
+            # One time step has no step size to read (set_df_index_freq would raise)
+            self.logger.error(
+                "The retrieved history holds a single time step, which is not enough "
+                "to use. Check sensor names and recorder history settings."
+            )
+            return False
         self.df_final = set_df_index_freq(self.df_final)
         if self.df_final.index.freq != self.freq:
             self.logger.error(
@@ -987,12 +2173,36 @@ class RetrieveHass:
         # entire range is listed here without a matching df_final column, so
         # consumers must key off df_final.columns rather than this list.
         self.var_list = var_list
+        # Keep the aux series to the labels df_final holds. Every day is on one
+        # grid now, so nothing is expected to fall outside it; the filter stays
+        # as a guard for the documented contract.
+        final_index = self.df_final.index
+        for var, parts in staleness_by_var.items():
+            last = pd.concat([last for last, _, _ in parts])
+            count = pd.concat([count for _, count, _ in parts])
+            if straddles:
+                # A bucket across midnight has an entry from each day: the later real
+                # state wins (a day with no real state there is skipped) and the
+                # readings add up.
+                last = last.groupby(level=0).last()
+                count = count.groupby(level=0).sum()
+            on_final = last.index.isin(final_index)
+            if not on_final.all():
+                self.logger.debug(
+                    f"Staleness data of {var}: {int((~on_final).sum())} of {len(last)} "
+                    "buckets are off the history grid and were left out"
+                )
+            self.bucket_last_state[var] = last[on_final]
+            self.bucket_row_count[var] = count[count.index.isin(final_index)]
+            markers = parts[0][2].append([m for _, _, m in parts[1:]]).unique().sort_values()
+            self.marker_buckets[var] = markers[markers.isin(final_index)]
         return True
 
     async def get_data_websocket(
         self,
         days_list: pd.date_range,
         var_list: list[str],
+        keep_websocket_gaps: bool = False,
     ) -> bool:
         r"""
         Retrieve the actual data from hass.
@@ -1004,6 +2214,11 @@ class RetrieveHass:
             be the exact name of the sensor in Home Assistant. \
             For example: ['sensor.home_load', 'sensor.home_pv']
         :type var_list: list
+        :param keep_websocket_gaps: When True, a time step with no statistics for a \
+            variable stays NaN instead of being filled with the last value, so a \
+            stretch without data shows up as a gap. Used by battery \
+            self-identification only. Defaults to False
+        :type keep_websocket_gaps: bool, optional
         :return: The DataFrame populated with the retrieved data from hass
         :rtype: pandas.DataFrame
         """
@@ -1016,7 +2231,8 @@ class RetrieveHass:
             self.logger.error("WebSocket connection timed out")
             return False
         except Exception as e:
-            self.logger.error(f"Websocket connection error: {e}")
+            # The type only: a close reason or an error text can quote the server
+            self.logger.error(f"Websocket connection error: {type(e).__name__}")
             return False
 
         self.var_list = var_list
@@ -1024,23 +2240,86 @@ class RetrieveHass:
         # Calculate time range
         start_time = min(days_list).to_pydatetime()
         end_time = datetime.now()
+        # Rows dated outside the requested period are not used, and a reply may not hold
+        # more rows than its span has 5-minute statistics periods.
+        window = (
+            self._as_utc(min(days_list)) - _REPLY_TIME_MARGIN,
+            pd.Timestamp.now(tz="UTC") + _REPLY_TIME_MARGIN,
+        )
+        # Spans of at most _STATISTICS_SPAN; the last one ends now.
+        first = self._as_utc(min(days_list))
+        bounds = list(pd.date_range(first, window[1] - _REPLY_TIME_MARGIN, freq=_STATISTICS_SPAN))
+        spans = [
+            (lo.to_pydatetime(), hi.to_pydatetime(), hi)
+            for lo, hi in zip(bounds[:-1], bounds[1:], strict=True)
+        ]
+        last_start = bounds[-1].to_pydatetime() if spans else start_time
+        spans.append((last_start, end_time, window[1] - _REPLY_TIME_MARGIN))
+        requests = len(spans) * len(var_list)
+        total_timeout = min(_STATISTICS_REQUEST_TIMEOUT * requests, _STATISTICS_TOTAL_TIMEOUT)
+
+        async def _get_statistics() -> dict[str, Any] | None:
+            # One request per sensor and span, so the WebSocket message size limit holds
+            # for any number of sensors and days.
+            stats: dict[str, Any] = {}
+            for var in var_list:
+                parts = []
+                for lo, hi, hi_utc in spans:
+                    reply = await asyncio.wait_for(
+                        self._client.get_statistics(
+                            start_time=lo,
+                            end_time=hi,
+                            statistic_ids=[var],
+                            period="5minute",
+                        ),
+                        timeout=_STATISTICS_REQUEST_TIMEOUT,
+                    )
+                    rows = reply.get(var) if isinstance(reply, dict) else None
+                    if rows is None:
+                        continue
+                    if not isinstance(rows, list):
+                        self.logger.warning(f"Statistics of {var} are not a list of rows, not used")
+                        continue
+                    span = min(hi_utc + _REPLY_TIME_MARGIN, window[1]) - max(
+                        self._as_utc(pd.Timestamp(lo)) - _REPLY_TIME_MARGIN, window[0]
+                    )
+                    # A span that is empty (requested days all in the future) holds none
+                    max_rows = max(int(span / _STATISTICS_PERIOD), 0) + 1
+                    if len(rows) > max_rows:
+                        self.logger.error(
+                            f"Home Assistant's statistics reply for {var} has more rows than "
+                            f"the requested period holds (at most {max_rows}), so it is not used."
+                        )
+                        return None
+                    # Reduced to one value per start right away, so the parsed reply is
+                    # released before the next one is requested
+                    parts.append(self._statistics_series(rows, var, window))
+                    reply = rows = None
+                if parts:
+                    joined = pd.concat(parts) if len(parts) > 1 else parts[0]
+                    stats[var] = joined.groupby(level=0).mean()
+            return stats
 
         # Try to get statistics data (which contains the actual historical data)
         try:
             # Get statistics data with 5-minute period for good resolution
             t0 = time.time()
-            stats_data = await asyncio.wait_for(
-                self._client.get_statistics(
-                    start_time=start_time,
-                    end_time=end_time,
-                    statistic_ids=var_list,
-                    period="5minute",
-                ),
-                timeout=30.0,
-            )
+            try:
+                stats_data = await asyncio.wait_for(_get_statistics(), timeout=total_timeout)
+            except TimeoutError:
+                self.logger.error(
+                    STATISTICS_TIMED_OUT.format(
+                        each=_STATISTICS_REQUEST_TIMEOUT, total=total_timeout, count=requests
+                    )
+                )
+                return False
+            if stats_data is None:
+                return False
 
             # Convert statistics data to DataFrame
-            self.df_final = self._convert_statistics_to_dataframe(stats_data, var_list)
+            self.df_final = self._convert_statistics_to_dataframe(
+                stats_data, var_list, forward_fill=not keep_websocket_gaps, window=window
+            )
 
             t1 = time.time()
             self.logger.info(f"Statistics data retrieval took {t1 - t0:.2f} seconds")
@@ -1048,13 +2327,15 @@ class RetrieveHass:
             return not self.df_final.empty
 
         except Exception as e:
-            self.logger.error(f"Failed to get data via WebSocket: {e}")
+            # The type only: an error reply's code and message come from the server
+            self.logger.error(f"Failed to get data via WebSocket: {type(e).__name__}")
             return False
 
     def get_data_influxdb(
         self,
         days_list: pd.date_range,
         var_list: list,
+        session=None,
     ) -> bool:
         """
         Retrieve data from InfluxDB database.
@@ -1082,16 +2363,109 @@ class RetrieveHass:
             self.logger.error("Empty days_list provided")
             return False
 
-        client = self._init_influx_client()
+        if session is None:
+            session = _influx_session(INFLUXDB_READ_DEADLINE_S)
+        client = self._init_influx_client(session=session)
         if not client:
             return False
+        try:
+            return self._read_influx(client, days_list, var_list)
+        except _InfluxDeadlineExceeded:
+            # When the read was cut, the action that cut it says why
+            if not session.was_cut():
+                self.logger.error(
+                    f"InfluxDB read stopped: it took longer than {INFLUXDB_READ_DEADLINE_S} s"
+                )
+            return False
+        except _InfluxReadStopped:
+            self.logger.error(
+                "InfluxDB read stopped: could not reach the configured InfluxDB server"
+            )
+            return False
+        finally:
+            client.close()
 
+    async def _get_data_influxdb_off_loop(self, days_list: pd.date_range, var_list: list) -> bool:
+        """get_data_influxdb on the InfluxDB threads, returning by the deadline.
+
+        The client blocks, so it runs off the event loop, which keeps serving every other
+        request while the server is slow or silent. The action, and any lock it holds,
+        returns a few seconds after INFLUXDB_READ_DEADLINE_S even if a reply is still
+        trickling in: the read's connections are then shut and its thread left to end.
+        That wait starts when the read is submitted, so a read still queued behind busy
+        threads by then is dropped without running. What the read logs once its action
+        has returned goes to db_detail_logger, not to the action's log.
+        """
+        session = _influx_session(INFLUXDB_READ_DEADLINE_S)
+        state = {"thread": None, "abandoned": False}
+
+        def run():
+            with _abandoned_lock:
+                state["thread"] = threading.get_ident()
+                if state["abandoned"]:
+                    _abandoned_reads.add(state["thread"])
+            try:
+                return self.get_data_influxdb(days_list, var_list, session)
+            finally:
+                with _abandoned_lock:
+                    _abandoned_reads.discard(state["thread"])
+                    state["thread"] = None
+
+        def abandon():
+            session.cut()
+            # A read that has not started yet never will
+            future.cancel()
+            with _abandoned_lock:
+                state["abandoned"] = True
+                if state["thread"] is not None:
+                    _abandoned_reads.add(state["thread"])
+            # However it ends, it has been answered for here
+            read.add_done_callback(lambda f: f.cancelled() or f.exception())
+
+        add_filter = getattr(self.logger, "addFilter", None)
+        if add_filter is not None:
+            add_filter(_abandoned_read_filter)  # added once per logger
+        # In the request's context, as asyncio.to_thread would run it: a dry run's
+        # records then stay with its reply, out of the action log (web_server._dry_run_log)
+        future = _influx_executor.submit(contextvars.copy_context().run, run)
+        read = asyncio.wrap_future(future)
+        try:
+            # shield: the read is not cancelled, so it can still be waited on below
+            return await asyncio.wait_for(
+                asyncio.shield(read), INFLUXDB_READ_DEADLINE_S + INFLUXDB_DEADLINE_MARGIN_S
+            )
+        except asyncio.CancelledError:
+            # Nobody waits for this read any more: end it too
+            abandon()
+            self.logger.error("InfluxDB read stopped: the action was cancelled")
+            raise
+        except TimeoutError:
+            session.cut()
+            future.cancel()
+            # A moment for the read to end, so that what it logs stays with this action
+            try:
+                await asyncio.wait({read}, timeout=INFLUXDB_CUT_GRACE_S)
+            except asyncio.CancelledError:
+                abandon()
+                self.logger.error("InfluxDB read stopped: the action was cancelled")
+                raise
+            abandon()
+            self.logger.error(
+                f"InfluxDB read stopped: it took longer than {INFLUXDB_READ_DEADLINE_S} s"
+            )
+            return False
+
+    def _read_influx(self, client, days_list: pd.date_range, var_list: list) -> bool:
+        """The body of get_data_influxdb, with a connected client."""
         # Convert all timestamps to UTC for comparison, then make naive for InfluxDB
         # This ensures we compare actual instants in time, not wall clock times
         # InfluxDB queries expect naive UTC timestamps (with 'Z' suffix). The end is
         # capped at the current time so FILL(previous) cannot create fake future points.
         start_time, requested_end, end_time = self._utc_query_window(days_list)
         total_days = (end_time - start_time).days
+        # A measurement whose tag query failed is asked once per read (see
+        # _discover_entity_measurement); the next read asks again
+        self._failed_tag_measurements = set()
 
         self.logger.info(f"Retrieving {len(var_list)} sensors over {total_days} days from InfluxDB")
         self.logger.debug(f"Time range: {start_time} to {end_time}")
@@ -1130,8 +2504,6 @@ class RetrieveHass:
 
             sensor_dfs.append(df_variable)
 
-        client.close()
-
         if failed_variables:
             self.logger.error(
                 f"InfluxDB expression evaluation failed for: {sorted(set(failed_variables))}"
@@ -1167,7 +2539,9 @@ class RetrieveHass:
         try:
             self.df_final = set_df_index_freq(self.df_final)
         except Exception as e:
-            self.logger.error(f"Exception occurred while setting DataFrame index frequency: {e}")
+            self.logger.error(
+                f"Exception occurred while setting DataFrame index frequency: {type(e).__name__}"
+            )
             return False
 
         if self.df_final.index.freq != self.freq:
@@ -1260,6 +2634,8 @@ class RetrieveHass:
             elif variable not in plain_sensors:
                 plain_sensors.append(variable)
 
+        if not await self._vm_load_ca():
+            return False
         padded_start = start_time - INFLUX_EXPRESSION_LOOKBACK
         semaphore = asyncio.Semaphore(4)
 
@@ -1267,7 +2643,7 @@ class RetrieveHass:
             async with semaphore:
                 return await self._fetch_sensor_data_vm(session, entity, window_start, end_time)
 
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(timeout=VM_CLIENT_TIMEOUT) as session:
             fetched = await asyncio.gather(
                 *[_fetch_one(session, s, start_time) for s in plain_sensors],
                 *[_fetch_one(session, e, padded_start) for e in expression_entities],
@@ -1340,10 +2716,36 @@ class RetrieveHass:
             ) from None
         return {"Authorization": f"Basic {token}"}
 
-    def _vm_ssl(self) -> bool | None:
-        """aiohttp ``ssl`` argument: False disables certificate verification over HTTPS."""
-        if self.victoriametrics_use_ssl and not self.victoriametrics_verify_ssl:
+    async def _vm_load_ca(self) -> bool:
+        """Load the CA bundle victoriametrics_verify_ssl names, once, off the event loop
+        (see db_aiohttp_ssl). False, with a fixed line in the action log, when it cannot
+        be used: VictoriaMetrics is then not contacted."""
+        if not self.victoriametrics_use_ssl or not isinstance(self.victoriametrics_verify_ssl, str):
+            return True
+        if getattr(self, "_vm_ca_context", None) is None:
+            self._vm_ca_context = await db_aiohttp_ssl(
+                self.victoriametrics_verify_ssl, "victoriametrics_verify_ssl"
+            )
+        if self._vm_ca_context is None:
+            self.logger.error(db_ca_unusable("VictoriaMetrics"))
             return False
+        return True
+
+    def _vm_ssl(self):
+        """aiohttp ``ssl`` argument: False disables certificate verification over HTTPS,
+        a context checks the certificate against the CA bundle victoriametrics_verify_ssl
+        names, as _vm_load_ca loaded it. Raises _DbCaUnusable for a bundle that was not
+        loaded: it is never loaded here, on the event loop, and never replaced by the
+        default CAs."""
+        if not self.victoriametrics_use_ssl:
+            return None
+        if self.victoriametrics_verify_ssl is False:
+            return False
+        if isinstance(self.victoriametrics_verify_ssl, str):
+            context = getattr(self, "_vm_ca_context", None)
+            if context is None:
+                raise _DbCaUnusable()
+            return context
         return None
 
     def _vm_selector(self, sensor: str) -> str:
@@ -1403,13 +2805,18 @@ class RetrieveHass:
             self.logger.error(f"Invalid VictoriaMetrics credentials: {e}")
             return None
         try:
+            ssl_arg = self._vm_ssl()
+        except _DbCaUnusable:
+            self.logger.error(db_ca_unusable("VictoriaMetrics"))
+            return None
+        try:
             # Redirects are not followed: the configured server must not be able to send
             # EMHASS, with its credentials, to an address and path of its choosing.
             async with session.get(
                 url,
                 params=params,
                 headers=headers,
-                ssl=self._vm_ssl(),
+                ssl=ssl_arg,
                 allow_redirects=False,
             ) as response:
                 body = await response.read()
@@ -1418,25 +2825,46 @@ class RetrieveHass:
                         "VictoriaMetrics returned 401 Unauthorized, check victoriametrics_username/password"
                     )
                     return None
-                if response.status > 299:
+                if response.status == 403:
                     self.logger.error(
-                        f"VictoriaMetrics query_range error {response.status} ({len(body)} bytes)"
+                        "VictoriaMetrics returned 403 Forbidden, check victoriametrics_username/password"
+                    )
+                    return None
+                if response.status > 299:
+                    # Neither the status nor the length of the reply: they would let a
+                    # caller probe the server
+                    db_detail_logger.warning(
+                        "VictoriaMetrics read failed: HTTP %s", response.status
+                    )
+                    self.logger.error(
+                        f"VictoriaMetrics query failed: {_unexpected_reply('VictoriaMetrics')}"
                     )
                     return None
                 payload = orjson.loads(body)
-        except aiohttp.ClientError as e:
+        except (aiohttp.ClientError, TimeoutError) as e:
+            # The total timeout raises TimeoutError, not a ClientError.
+            # Neither the URL nor the kind of connection error: see _db_error
             self.logger.error(
-                f"Network error connecting to VictoriaMetrics at {url}: {_upstream_error(e)}"
+                f"Network error connecting to VictoriaMetrics: {_db_error(e, 'VictoriaMetrics')}"
             )
             return None
         except (orjson.JSONDecodeError, ValueError) as e:
-            self.logger.error(f"Invalid JSON from VictoriaMetrics: {type(e).__name__}")
+            db_detail_logger.warning(
+                "VictoriaMetrics read failed: %s: %s", type(e).__name__, _printable(e)
+            )
+            self.logger.error(
+                f"VictoriaMetrics query failed: {_unexpected_reply('VictoriaMetrics')}"
+            )
             return None
         if not isinstance(payload, dict) or payload.get("status") != "success":
-            status = payload.get("status") if isinstance(payload, dict) else None
-            # Only a known value is shown: the field is the server's text
-            shown = status if status == "error" else "unexpected"
-            self.logger.error(f"VictoriaMetrics query failed (status {shown})")
+            detail = payload.get("error") if isinstance(payload, dict) else None
+            db_detail_logger.warning(
+                "VictoriaMetrics read failed: the reply is not a success: %s",
+                _printable(detail),
+            )
+            self.logger.error(
+                f"VictoriaMetrics query failed: {_unexpected_reply('VictoriaMetrics')}"
+            )
             return None
         return payload.get("data", {}).get("result", [])
 
@@ -1720,21 +3148,30 @@ class RetrieveHass:
             raise ValueError("Expression must produce a pandas Series result.")
         return result
 
-    def _init_influx_client(self):
-        """Initialize InfluxDB client connection."""
+    def _init_influx_client(self, session=None):
+        """Initialize InfluxDB client connection.
+
+        Every request the client makes, the ping included, ends by the deadline of
+        ``session`` (from _influx_session; by default a new one, so
+        INFLUXDB_READ_DEADLINE_S from the ping).
+        """
         try:
             from influxdb import InfluxDBClient
         except ImportError:
             self.logger.error("InfluxDB client not installed. Install with: pip install influxdb")
             return None
 
+        if self.influxdb_use_ssl and isinstance(self.influxdb_verify_ssl, str):
+            # Loaded here, on the read's own thread: a path that blocks (a stale network
+            # mount) holds this read, bounded by its action's wait, not the event loop.
+            # One that cannot be loaded stops the read: no request, so no login, is sent.
+            if db_ca_context(self.influxdb_verify_ssl, "influxdb_verify_ssl") is None:
+                self.logger.error(db_ca_unusable("InfluxDB"))
+                return None
+        if session is None:
+            session = _influx_session(INFLUXDB_READ_DEADLINE_S)
+        client = None
         try:
-            import requests
-
-            # A redirect raises instead of being followed: the configured server must
-            # not be able to send EMHASS, with its login, to an address of its choosing.
-            session = requests.Session()
-            session.max_redirects = 0
             client = InfluxDBClient(
                 host=self.influxdb_host,
                 port=self.influxdb_port,
@@ -1743,6 +3180,8 @@ class RetrieveHass:
                 database=self.influxdb_database,
                 ssl=self.influxdb_use_ssl,
                 verify_ssl=self.influxdb_verify_ssl,
+                timeout=INFLUXDB_TIMEOUT_S,
+                retries=INFLUXDB_RETRIES,
                 session=session,
             )
             # Test connection
@@ -1757,7 +3196,9 @@ class RetrieveHass:
 
             return client
         except Exception as e:
-            self.logger.error(f"Failed to connect to InfluxDB: {_upstream_error(e)}")
+            self.logger.error(f"Failed to connect to InfluxDB: {_db_error(e, 'InfluxDB')}")
+            if client is not None:
+                client.close()
             return None
 
     def _shown_measurement(self, measurement) -> str:
@@ -1767,11 +3208,29 @@ class RetrieveHass:
             return repr(measurement)
         return "found on the server"
 
-    def _discover_entity_measurement(self, client, entity_id: str) -> str:
-        """Auto-discover which measurement contains the given entity."""
+    def _discover_entity_measurement(self, client, entity_id: str) -> str | None:
+        """Auto-discover which measurement contains the given entity.
+
+        When a SHOW TAG VALUES it needs fails in any way but a refusal (see
+        _refused_query): no reply (a read timeout, a reset, a reply cut off part way: the
+        query is skipped, see _could_not_connect), a 5xx, a 408 or 429, a reply that is
+        not JSON (one cut off with no length given), or an error inside a 200 (InfluxDB's
+        own query timeout), that measurement is returned, not cached, and its SELECT
+        decides (see _fetch_sensor_data): data there means it is the first measurement
+        in the search order to hold the entity, which is what the tag query would have
+        found; no data skips the sensor. Neither a later measurement that also holds it
+        (a sensor whose unit changed is in both, read 1000 times off from the other) nor
+        the default measurement is taken. Such a measurement is remembered for the rest
+        of the read: a later sensor that gets to it is sent to it the same way, without
+        asking again. A refusal is passed over as before, so a server that refuses SHOW
+        TAG VALUES still falls back to the default measurement; so is an empty reply,
+        which is how a measurement without the entity answers.
+        """
         # Check cache first
         if entity_id in self._measurement_cache:
             return self._measurement_cache[entity_id]
+        # The measurements whose tag query failed in this read (see _read_influx)
+        failed = self.__dict__.setdefault("_failed_tag_measurements", set())
 
         try:
             # Get all available measurements
@@ -1793,6 +3252,8 @@ class RetrieveHass:
             for measurement in all_measurements:
                 if measurement not in measurements:
                     continue  # Skip if measurement doesn't exist
+                if measurement in failed:
+                    return measurement
 
                 try:
                     # Use SHOW TAG VALUES to get all entity_ids in this measurement
@@ -1817,17 +3278,35 @@ class RetrieveHass:
                             self._measurement_cache[entity_id] = measurement
                             return measurement
 
+                except _INFLUX_READ_ENDED:
+                    raise
                 except Exception as query_error:
                     self.logger.debug(
                         f"Tag query failed for measurement {self._shown_measurement(measurement)}: "
-                        f"{_upstream_error(query_error)}"
+                        f"{_db_error(query_error, 'InfluxDB', logging.DEBUG)}"
                     )
-                    continue
+                    # Only a server that cannot be connected to ends the read. A 4xx
+                    # says the server refuses the query: the next measurement is
+                    # searched. On any other failure the measurements after this one
+                    # cannot say where the entity is first: this one's SELECT decides
+                    if _could_not_connect(query_error):
+                        raise _InfluxReadStopped() from None
+                    if _refused_query(query_error):
+                        continue
+                    failed.add(measurement)
+                    return measurement
 
+        except _INFLUX_READ_ENDED:
+            # Ends the whole read, not just this entity's discovery: no query on the
+            # default measurement of a server that cannot be reached
+            raise
         except Exception as e:
             self.logger.error(
-                f"Error discovering measurement for entity {entity_id!r}: {_upstream_error(e)}"
+                f"Error discovering measurement for entity {entity_id!r}: "
+                f"{_db_error(e, 'InfluxDB')}"
             )
+            if _unreachable(e):
+                raise _InfluxReadStopped() from None
 
         # Fallback to default measurement if not found
         self.logger.warning(
@@ -1886,6 +3365,11 @@ class RetrieveHass:
 
         # Auto-discover which measurement contains this entity
         measurement = self._discover_entity_measurement(client, entity_id)
+        # Not found by a tag query but sent there after one failed: no data means the
+        # entity may be in a later measurement, which is not taken
+        unconfirmed = self._measurement_cache.get(entity_id) != measurement and (
+            measurement in self.__dict__.get("_failed_tag_measurements", ())
+        )
         if not measurement:
             self.logger.warning(f"Entity '{entity_id}' not found in any InfluxDB measurement")
             return None
@@ -1905,6 +3389,12 @@ class RetrieveHass:
             points = list(result.get_points())
 
             if not points:
+                if unconfirmed:
+                    self.logger.error(
+                        f"InfluxDB sensor {entity_id!r} skipped: a query looking for its "
+                        "measurement failed"
+                    )
+                    return None
                 self.logger.warning(
                     f"No data found for entity: {entity_id} in measurement "
                     f"{self._shown_measurement(measurement)}"
@@ -1949,12 +3439,18 @@ class RetrieveHass:
             )
             return df_sensor
 
+        except _INFLUX_READ_ENDED:
+            raise
         except Exception as e:
             self.logger.error(
                 f"Failed to query entity {entity_id!r} from measurement "
                 f"{self._shown_measurement(measurement)}: "
-                f"{_upstream_error(e)}"
+                f"{_db_error(e, 'InfluxDB')}"
             )
+            # Only a server that cannot be connected to ends the read: a timeout or a
+            # reset on this query skips this sensor, as a missing sensor is skipped
+            if _could_not_connect(e):
+                raise _InfluxReadStopped() from None
             return None
 
     def _validate_sensor_list(self, target_list: list, list_name: str) -> list:
@@ -2285,13 +3781,14 @@ class RetrieveHass:
             )
             return None
         # Set the URL
-        if self.hass_url == hass_url:  # If we are using the supervisor API
-            url = self.hass_url + "/states/" + entity_id
+        if _uses_supervisor_api(self.hass_url):  # If we are using the supervisor API
+            url = hass_url + "/states/" + entity_id
         else:  # Otherwise the Home Assistant Core API it is
-            url = self.hass_url + "api/states/" + entity_id
+            url = self.hass_url.rstrip("/") + "/api/states/" + entity_id
         headers = {
             "Authorization": header_auth + " " + self.long_lived_token,
             "content-type": header_accept,
+            **NO_COMPRESSION,
         }
         # Preparing the data dict to be published
         if type_var == "cost_fun":
@@ -2491,7 +3988,9 @@ class RetrieveHass:
             }
         if extra_attributes:
             data["attributes"].update(extra_attributes)
-        # Actually post the data
+        # Actually post the data. skipped: not posted because the publish in progress
+        # ran out of time (counted there, one warning at its end).
+        skipped = False
         if self.get_data_from_file or dont_post:
             # Create mock response for file mode or dont_post mode
             self.logger.debug(
@@ -2499,29 +3998,55 @@ class RetrieveHass:
             )
             response_ok = True
             response_status_code = 200
+        elif is_refused_placeholder(self.hass_url, self.long_lived_token):
+            # A token was set without a URL (and dropped), so nothing is posted there either.
+            self.logger.error(PLACEHOLDER_URL_REFUSED)
+            response_ok = False
+            response_status_code = 0
+        elif (post_timeout := self._post_timeout()) is None:
+            # The publish in progress has used its time: nothing more is sent
+            response_ok = False
+            response_status_code = 0
+            skipped = True
         else:
             # Always use REST API for posting data, regardless of use_websocket setting
             # Use persistent session for connection reuse (avoids TLS handshake per request)
             self.logger.debug(f"Posting data to URL: {url}")
             try:
                 session = await self._get_session()
+                # A redirect is not followed: a 307 or 308 would send the posted state
+                # to the host it names.
                 async with session.post(
                     url,
                     headers=headers,
                     data=orjson.dumps(data).decode("utf-8"),
                     ssl=self.ssl_verify,
+                    allow_redirects=False,
+                    timeout=post_timeout,
                 ) as response:
-                    # Read response body to explicitly release connection immediately
-                    await response.read()
+                    # The body is not read: only the status counts, and the session's
+                    # connections are closed after each request (force_close)
 
                     # Store response data since we need to access it after the context manager
-                    response_ok = response.ok
+                    # (response.ok is also true for a redirect)
+                    response_ok = 200 <= response.status < 300
                     response_status_code = response.status
+                    if _is_redirect(response.status):
+                        self.logger.error(HASS_REDIRECT_REFUSED)
                     self.logger.debug(
                         f"HTTP POST response: ok={response_ok}, status={response_status_code}"
                     )
+            except TimeoutError:
+                if self._cut_by_the_publish(post_timeout):
+                    # The publish's limit, not this post's: counted like a post not sent
+                    skipped = True
+                else:
+                    self.logger.error(rest_timed_out(f"the post to {entity_id}", post_timeout))
+                response_ok = False
+                response_status_code = 500
             except Exception as e:
-                self.logger.error(f"Failed to post data to {entity_id}: {e}")
+                # The type only: a malformed reply's error quotes the bytes the server sent
+                self.logger.error(f"Failed to post data to {entity_id}: {type(e).__name__}")
                 response_ok = False
                 response_status_code = 500
 
@@ -2549,73 +4074,39 @@ class RetrieveHass:
                 # always sees a complete document, never the zero-byte window an
                 # in-place truncating write would expose. The uuid suffix keeps
                 # the temp name unique even if the same entity is published
-                # concurrently (this write is not under _metadata_lock).
+                # concurrently (this write is not on the metadata thread).
                 entity_file = data_file_path(entities_path, entity_id + ".json")
-                tmp_entity_path = entity_file.with_name(
-                    f"{entity_id}.json.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+                await asyncio.to_thread(
+                    state_files.replace_whole_sync,
+                    entity_file,
+                    orjson.dumps(parsed, option=orjson.OPT_INDENT_2),
+                    state_files.SHARED_MODE,
                 )
-                async with aiofiles.open(tmp_entity_path, "w") as file:
-                    await file.write(orjson.dumps(parsed, option=orjson.OPT_INDENT_2).decode())
-                os.replace(tmp_entity_path, entity_file)
 
-                # Save the required metadata to json file. The whole
-                # read-modify-write is serialized with a process-wide lock and
-                # committed via an atomic os.replace, so concurrent publishes
-                # sharing this file can neither interleave nor observe a
-                # truncated/half-written document.
-                metadata_path = entities_path / "metadata.json"
-                async with _metadata_lock:
-                    if os.path.isfile(metadata_path):
-                        async with aiofiles.open(metadata_path) as file:
-                            content = await file.read()
-                        try:
-                            metadata = orjson.loads(content)
-                        except orjson.JSONDecodeError:
-                            self.logger.error(
-                                f"Corrupted metadata file found at {metadata_path}. Creating a new one."
-                            )
-                            metadata = {}
-                            # Quarantine the corrupted file; tolerate it already
-                            # having been moved by a concurrent process.
-                            corrupt_path = entities_path / "metadata_corrupt.json"
-                            try:
-                                os.replace(metadata_path, corrupt_path)
-                            except FileNotFoundError:
-                                pass
-                    else:
-                        metadata = {}
+                # Save the required metadata to json file, on the metadata thread
+                # (save_metadata_entry); the time step in minutes, a day included.
+                entry = {
+                    "name": data_df.name,
+                    "device_class": device_class,
+                    "unit_of_measurement": unit_of_measurement,
+                    "friendly_name": friendly_name,
+                    "type_var": type_var,
+                    "optimization_time_step": int(self.freq.total_seconds() / 60),
+                }
+                if extra_attributes:
+                    entry["attributes"] = extra_attributes
+                await run_metadata_io(
+                    save_metadata_entry,
+                    entities_path / "metadata.json",
+                    entity_id,
+                    entry,
+                    int(self.freq.total_seconds() / 60),
+                    self.logger,
+                    state_files.shared_layout(self.emhass_conf),
+                )
+                self.logger.debug("Saved " + entity_id + " to json file")
 
-                    # Save entity metadata, key = entity_id
-                    metadata[entity_id] = {
-                        "name": data_df.name,
-                        "device_class": device_class,
-                        "unit_of_measurement": unit_of_measurement,
-                        "friendly_name": friendly_name,
-                        "type_var": type_var,
-                        "optimization_time_step": int(self.freq.seconds / 60),
-                    }
-                    if extra_attributes:
-                        metadata[entity_id]["attributes"] = extra_attributes
-
-                    # Find lowest frequency to set for continual loop freq
-                    if metadata.get("lowest_time_step") is None or metadata[
-                        "lowest_time_step"
-                    ] > int(self.freq.seconds / 60):
-                        metadata["lowest_time_step"] = int(self.freq.seconds / 60)
-
-                    # Atomic commit: write to a per-process temp file then
-                    # os.replace, so a concurrent reader always sees a complete
-                    # document (old or new, never a partial write).
-                    tmp_path = metadata_path.with_name(f"metadata.json.{os.getpid()}.tmp")
-                    async with aiofiles.open(tmp_path, "w") as file:
-                        await file.write(
-                            orjson.dumps(metadata, option=orjson.OPT_INDENT_2).decode()
-                        )
-                    os.replace(tmp_path, metadata_path)
-
-                    self.logger.debug("Saved " + entity_id + " to json file")
-
-        else:
+        elif not skipped:
             self.logger.warning(
                 f"Failed to post data to {entity_id}. Status code: {response_status_code}"
             )
@@ -2656,18 +4147,25 @@ class RetrieveHass:
                 "Not publishing: %r is not an entity id like sensor.my_name", entity_id
             )
             return False
-        if self.hass_url == hass_url:  # supervisor API
-            url = self.hass_url + "/states/" + entity_id
+        if _uses_supervisor_api(self.hass_url):  # supervisor API
+            url = hass_url + "/states/" + entity_id
         else:  # Home Assistant Core API
-            url = self.hass_url + "api/states/" + entity_id
+            url = self.hass_url.rstrip("/") + "/api/states/" + entity_id
         headers = {
             "Authorization": header_auth + " " + self.long_lived_token,
             "content-type": header_accept,
+            **NO_COMPRESSION,
         }
         data = {"state": state, "attributes": attributes}
         if self.get_data_from_file:
             self.logger.debug(f"Skipping scalar POST for {entity_id} (get_data_from_file)")
             return True
+        if is_refused_placeholder(self.hass_url, self.long_lived_token):
+            self.logger.error(PLACEHOLDER_URL_REFUSED)
+            return False
+        post_timeout = self._post_timeout()
+        if post_timeout is None:
+            return False
         try:
             session = await self._get_session()
             async with session.post(
@@ -2675,81 +4173,140 @@ class RetrieveHass:
                 headers=headers,
                 data=orjson.dumps(data, option=orjson.OPT_SERIALIZE_NUMPY).decode("utf-8"),
                 ssl=self.ssl_verify,
+                allow_redirects=False,
+                timeout=post_timeout,
             ) as response:
-                await response.read()
-                if response.ok:
+                # Only the status counts; the body is not read
+                if _is_redirect(response.status):
+                    self.logger.error(HASS_REDIRECT_REFUSED)
+                    return False
+                if 200 <= response.status < 300:
                     self.logger.info("Successfully posted to %s = %r", entity_id, state)
                     return True
                 self.logger.warning(f"Failed to post {entity_id}. Status code: {response.status}")
                 return False
+        except TimeoutError:
+            if not self._cut_by_the_publish(post_timeout):
+                self.logger.error(rest_timed_out(f"the post to {entity_id}", post_timeout))
+            return False
         except Exception as e:
-            self.logger.error(f"Failed to post data to {entity_id}: {e}")
+            self.logger.error(f"Failed to post data to {entity_id}: {type(e).__name__}")
             return False
 
+    def _statistics_series(
+        self,
+        rows: list,
+        entity_id: str,
+        window: tuple[pd.Timestamp, pd.Timestamp] | None,
+    ) -> pd.Series:
+        """One sensor's statistics rows as finite floats indexed by their UTC start.
+
+        The value is the row's mean, else its sum, max or min. Rows sharing a start are
+        averaged into one. Left out: rows whose start is not a time in ``window`` (None
+        keeps every time), whose start or value is not a JSON scalar, and values that are
+        not finite numbers. A start is milliseconds since the epoch or an ISO 8601 text.
+        """
+        ms_starts, ms_values, text_starts, text_values = [], [], [], []
+        skipped = 0
+        for stat in rows:
+            if not isinstance(stat, dict):
+                skipped += 1
+                continue
+            start = stat.get("start")
+            value = None
+            for key in ("mean", "sum", "max", "min"):
+                if stat.get(key) is not None:
+                    value = stat[key]
+                    break
+            if value is None:
+                continue
+            if not isinstance(value, _SCALAR_TYPES):
+                skipped += 1
+            elif isinstance(start, int | float):
+                ms_starts.append(_state_as_float(start))
+                ms_values.append(value)
+            elif isinstance(start, str) and len(start) <= _MAX_TIME_TEXT:
+                text_starts.append(start)
+                text_values.append(value)
+            else:
+                skipped += 1
+        # Parsed in bulk: a start that is not a time becomes NaT and is left out below
+        at_ms = pd.to_datetime(
+            np.asarray(ms_starts, dtype="float64"), unit="ms", utc=True, errors="coerce"
+        )
+        at_text = pd.to_datetime(
+            pd.Series(text_starts, dtype=object), utc=True, format="ISO8601", errors="coerce"
+        )
+        starts = pd.DatetimeIndex(at_ms).append(pd.DatetimeIndex(at_text))
+        values = np.array([_state_as_float(v) for v in ms_values + text_values], dtype="float64")
+        in_window = np.asarray(starts.notna())
+        if window is not None:
+            in_window &= np.asarray((starts >= window[0]) & (starts <= window[1]))
+        outside = int((~in_window).sum())
+        if outside:
+            self.logger.warning(
+                f"Left out {outside} of {len(rows)} statistics rows of {entity_id}: "
+                "they are dated outside the requested period."
+            )
+        keep = in_window & np.isfinite(values)
+        if skipped or int((in_window & ~keep).sum()):
+            self.logger.debug(
+                f"Left out statistics rows of {entity_id} that are not a finite number"
+            )
+        series = pd.Series(
+            values[keep], index=starts[keep].rename("timestamp"), name=entity_id, dtype="float64"
+        )
+        return series.groupby(level=0).mean()
+
     def _convert_statistics_to_dataframe(
-        self, stats_data: dict[str, Any], var_list: list[str]
+        self,
+        stats_data: dict[str, Any],
+        var_list: list[str],
+        forward_fill: bool = True,
+        window: tuple[pd.Timestamp, pd.Timestamp] | None = None,
     ) -> pd.DataFrame:
-        """Convert WebSocket statistics data to DataFrame."""
-        import pandas as pd
+        r"""
+        Convert WebSocket statistics data to DataFrame.
 
-        # Initialize empty DataFrame
-        df_final = pd.DataFrame()
-
-        # The websocket manager already extracts the 'result' portion
-        # so stats_data should be directly the entity data dictionary
-
+        :param stats_data: Statistics rows from the websocket, keyed by entity id.
+        :type stats_data: dict[str, Any]
+        :param var_list: Entity ids to include as columns.
+        :type var_list: list[str]
+        :param forward_fill: Fill time steps that have no statistics with the last \
+            value (default). When False they stay NaN, so a stretch without data \
+            is kept as a gap. A time step shorter than the 5-minute statistics \
+            period still takes the value of the row whose period it falls in.
+        :type forward_fill: bool, optional
+        :param window: The first and last UTC time a row may start at; rows outside \
+            it are left out. get_data_websocket passes the requested period, which \
+            bounds the time steps built here. None keeps every row.
+        :type window: tuple[pd.Timestamp, pd.Timestamp] | None, optional
+        :return: Statistics resampled to the time step, indexed in the local \
+            time zone. Empty when no entity has usable statistics.
+        :rtype: pd.DataFrame
+        """
+        series = []
         for entity_id in var_list:
             if entity_id not in stats_data:
                 self.logger.warning(f"No statistics data for {entity_id}")
                 continue
-
             entity_stats = stats_data[entity_id]
-
-            if not entity_stats:
+            if isinstance(entity_stats, pd.Series):
+                # Already reduced by get_data_websocket
+                values = entity_stats
+            elif not entity_stats:
                 continue
-
-            # Convert statistics to DataFrame
-            entity_data = []
-            for _i, stat in enumerate(entity_stats):
-                try:
-                    # Handle timestamp from start time (milliseconds or ISO string)
-                    if isinstance(stat["start"], int | float):
-                        # Convert from milliseconds to datetime with UTC timezone
-                        timestamp = pd.to_datetime(stat["start"], unit="ms", utc=True)
-                    else:
-                        # Assume ISO string
-                        timestamp = pd.to_datetime(stat["start"], utc=True)
-
-                    # Use mean, max, min or sum depending on what's available
-                    value = None
-                    if "mean" in stat and stat["mean"] is not None:
-                        value = stat["mean"]
-                    elif "sum" in stat and stat["sum"] is not None:
-                        value = stat["sum"]
-                    elif "max" in stat and stat["max"] is not None:
-                        value = stat["max"]
-                    elif "min" in stat and stat["min"] is not None:
-                        value = stat["min"]
-
-                    if value is not None:
-                        try:
-                            value = float(value)
-                            entity_data.append({"timestamp": timestamp, entity_id: value})
-                        except (ValueError, TypeError):
-                            self.logger.debug(f"Could not convert value to float: {value}")
-
-                except (KeyError, ValueError, TypeError) as e:
-                    self.logger.debug(f"Skipping invalid statistic for {entity_id}: {e}")
-                    continue
-
-            if entity_data:
-                entity_df = pd.DataFrame(entity_data)
-                entity_df.set_index("timestamp", inplace=True)
-
-                if df_final.empty:
-                    df_final = entity_df
-                else:
-                    df_final = df_final.join(entity_df, how="outer")
+            elif not isinstance(entity_stats, list):
+                self.logger.warning(f"Statistics of {entity_id} are not a list of rows, not used")
+                continue
+            else:
+                values = self._statistics_series(entity_stats, entity_id, window)
+            if not values.empty:
+                series.append(values.rename(entity_id))
+        # One value per start in each series, so aligning them is a union of their
+        # starts. (Joining frames with repeated starts would pair every row of one
+        # sensor with every row of another at that start.)
+        df_final = pd.concat(series, axis=1) if series else pd.DataFrame()
 
         # Process the final DataFrame
         if not df_final.empty:
@@ -2768,10 +4325,22 @@ class RetrieveHass:
             try:
                 df_final = df_final.resample(self.freq).mean()
             except Exception as e:
-                self.logger.warning(f"Could not resample data to {self.freq}: {e}")
+                self.logger.warning(f"Could not resample data to {self.freq}: {type(e).__name__}")
 
-            # Forward fill missing values
-            df_final = df_final.ffill()
+            # Forward fill missing values. Callers that need to see a stretch with
+            # no statistics as a gap pass forward_fill=False: a missing row there
+            # means no statistics were compiled for that period, not that the value
+            # stayed the same.
+            if forward_fill:
+                df_final = df_final.ffill()
+            else:
+                # Each statistics row covers a 5-minute period. With a time step
+                # shorter than that, hold a row over the steps inside its own period
+                # only, so the normal 5-minute spacing is not read as a gap.
+                # hold = ceil(period / freq) - 1 steps (floor division on the negative).
+                hold = -(-_STATISTICS_PERIOD // pd.Timedelta(self.freq)) - 1
+                if hold > 0:
+                    df_final = df_final.ffill(limit=hold)
 
             # Set frequency for the DataFrame index
             df_final = set_df_index_freq(df_final)

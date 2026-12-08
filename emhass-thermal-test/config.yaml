@@ -1,7 +1,7 @@
 name: EMHASS Thermal Test
-description: Isolated EMHASS 0.18.10 with heat-topology minimum on-time and battery fleet direction control
+description: Isolated EMHASS 0.20.0 with heat-topology minimum on-time and battery fleet direction control
 url: https://github.com/ErikT80/emhass
-version: v0.18.10-ems1
+version: v0.20.0-ems1
 slug: emhass-thermal-test
 arch:
   - amd64
@@ -33,6 +33,8 @@ schema:
   hass_url: "str?"
   long_lived_token: "password?"
   emhass_api_token: "password?"
+  emhass_allowed_hosts: "str?"
+  emhass_frame_ancestors: "str?"
   data_path: "list(default|/config|/data|/share|/share/emhass)?"
   config_path: "list(default|/config/config.json|/share/config.json|/share/emhass/config.json)?"
   time_zone: "match((\\w+)?(\\/)(\\w+))?"
