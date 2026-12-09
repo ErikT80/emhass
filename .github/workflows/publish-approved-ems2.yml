@@ -5,6 +5,8 @@ on:
       - publication/v0.20.0-ems2
     paths:
       - .github/workflows/publish-approved-ems2.yml
+      - scripts/smoke_ems_native.py
+      - .github/scripts/smoke_emhass_thermal_test.sh
 
 concurrency:
   group: emhass-ems-release

@@ -178,7 +178,8 @@ def main():
             assert received[0] == 201 or received[0] == 200, str(received)[:300]
             code, last = call("/api/v1/last-run")
             assert code == 200 and last["schema_version"] == "1.1", last
-            assert last["emhass_version"] == os.environ.get("EXPECTED_EMHASS_VERSION", "0.20.0+ems1"), last
+            expected_version = os.environ.get("EXPECTED_EMHASS_VERSION", "0.20.0+ems1")
+            assert last["emhass_version"] == expected_version, last
             assert last["status"] == "ok", last
             code, plan = call("/api/v1/plan")
             assert code == 200 and len(plan["plan"]) == n and plan["status"] == "ok", plan
