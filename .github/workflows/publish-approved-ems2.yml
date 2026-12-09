@@ -16,6 +16,7 @@ permissions:
 env:
   APPROVED_SHA: ${{ github.sha }}
   VERSION: v0.20.0-ems2
+  EXPECTED_EMHASS_VERSION: 0.20.0+ems2
   IMAGE: ghcr.io/erikt80/emhass
 
 jobs:

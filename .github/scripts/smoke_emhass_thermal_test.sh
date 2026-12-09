@@ -106,4 +106,4 @@ test "$(docker exec "$container" sha256sum /data/data_signing.key)" = "$key_befo
 # Use a second app instance inside the network-isolated container and a loopback
 # Home Assistant fixture. The add-on configuration and private data above stay intact.
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-docker exec -i "$container" python - < "$script_dir/../../scripts/smoke_ems_native.py"
+docker exec -i --env "EXPECTED_EMHASS_VERSION=${EXPECTED_EMHASS_VERSION:-0.20.0+ems1}" "$container" python - < "$script_dir/../../scripts/smoke_ems_native.py"
