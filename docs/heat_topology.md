@@ -203,6 +203,8 @@ timestep. The same field works in saved `heat_topology` and in the
 `heat_topology` object sent with an MPC request. For flat configurations use
 `def_load_config[k].thermal_source` for a source feeding a tank, or
 `def_load_config[k].thermal_battery` for a standalone thermal battery.
+For a standalone entry with a separate `thermal_source` block, put the levels
+and any thermal power ceiling in that source block.
 
 This setting supplies the source's power equation in both modulating and
 semi-continuous modes. The selected mode still controls the existing overshoot
@@ -230,7 +232,10 @@ setpoint at a lower effective delivered-heat ratio. This assumes the equipment
 can draw the requested electrical power while delivered heat saturates at the
 ceiling. Disabling capped levels instead would treat those states as physically
 unavailable, which could leave too little heat for comfort or conflict with an
-ongoing minimum-on obligation. Either approach can be modeled linearly.
+ongoing minimum-on obligation as the forecast changes between MPC calls. Both
+approaches can use DPP-compatible parameter updates. Disabling levels would
+update a per-step availability mask. Capping heat updates the per-step heat
+increments and keeps those electrical states available.
 
 The standalone thermal battery refreshes the heat coefficients through CVXPY
 parameters. Shared tanks retain their weather-dependent problem rebuild.
@@ -241,6 +246,8 @@ failure status and leaves the previous structured plan available. The
 structured plan and result DataFrame report configured setpoints exactly
 after checking the solver's selectors and power equation. Home Assistant's
 sensor display retains its existing two-decimal precision.
+
+See the [72-hour EMS replay results](ems/EMHASS_DISCRETE_POWER_VALIDATION.md).
 
 ##### Elga Ace example
 
