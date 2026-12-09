@@ -9421,6 +9421,7 @@ class Optimization:
                 not in (
                     "self",
                     "_build_start_perf",
+                    "discrete_levels",
                     "backend",
                     "fallback_reason",
                     "p_load_gains",
