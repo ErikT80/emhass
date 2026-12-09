@@ -1,10 +1,10 @@
-# EMHASS Thermal Test — 0.20.0 candidate
+# EMHASS Thermal Test — v0.20.0-ems2
 
-`v0.20.0-ems1` ports the two EMS optimizer extensions to upstream EMHASS 0.20.0. The installed production add-on is not upgraded by this validation branch. Do not select this branch in Supervisor or deploy it until both the fork and EMS compatibility/replay tests have passed and a release image has been explicitly published.
+`v0.20.0-ems2` adds optional discrete electrical heat-pump power levels to the EMS extensions in `v0.20.0-ems1`. This add-on uses the published multi-architecture image, not the source code on the default branch. See the [qualified release](https://github.com/ErikT80/emhass/releases/tag/v0.20.0-ems2). Continuous power remains the default; activate discrete planning only after the EMS compatibility checks.
 
 ## Upgrade and rollback prerequisites
 
-- Preserve the existing add-on slug, port 5001, ingress port 8099 and bearer-token configuration. Back up the entire existing add-on configuration and private data, not just the image tag. Retain `v0.18.10-ems1` and its data for rollback.
+- Preserve the existing add-on slug, port 5001, ingress port 8099 and bearer-token configuration. Back up the entire existing add-on configuration and private data, not just the image tag. Retain `v0.20.0-ems1` and its data for rollback.
 - Confirm the effective saved `continual_publish` is false before starting the candidate; AppDaemon remains the sole operational writer. Runtime false is not sufficient to stop a saved-config background publisher.
 - Keep `/data` persistent and private. Upstream 0.20.0 replaces `params.pkl` and `injection_dict.pkl` with private JSON and signs generated model files. If the configured `data_path` is different from `/data`, it is now input-only for CSV files. Refit native ML models if used; preserve `data_signing.key` across restarts. Roll back by restoring the pre-upgrade data backup with the previous image.
 - Optional `emhass_allowed_hosts` and `emhass_frame_ancestors` configure upstream browser guards for specific trusted names/origins. Do not disable auth or use wildcard exceptions. Local IP bearer calls and Supervisor ingress must pass the smoke tests.
@@ -25,7 +25,7 @@ Updating retains the existing `/config/config.json`. Open **Configuration** in t
 
 If you edit the file directly, restart the test app so it reloads its configuration. You can also pass `"set_battery_fleet_exclusive_direction": true` on a single optimization request. An explicit JSON `false` restores independent directions for that request. Omitting the flag uses the configured value, which defaults to `false`.
 
-For the heat pump, add `"minimum_on_timesteps": 4` to its existing `heat_topology.sources` entry, or include it in the `heat_topology` sent in the request. At 15-minute intervals four steps equal one hour. A continuously modulating heat pump also needs positive `min_power`, such as `440` W for a 1200 W source. The [heat topology guide](../docs/heat_topology.md#minimum-on-duration) shows the full source, storage and flow setup.
+For the heat pump, add `"minimum_on_timesteps": 4` to its existing `heat_topology.sources` entry, or include it in the `heat_topology` sent in the request. At 15-minute intervals four steps equal one hour. A continuously modulating heat pump also needs positive `min_power`, such as `440` W for a 1200 W source. The [heat topology guide](https://github.com/ErikT80/emhass/blob/v0.20.0-ems2/docs/heat_topology.md#minimum-on-duration) shows the full source, storage and flow setup.
 
 On each MPC call, pass the measured `def_current_state` and the number of completed ON steps as `def_current_on_timesteps`, in the same order as the compiled loads. For a single flow that is ON and has completed two steps, use `[true]` and `[2]`. With an existing EV load followed by the heat pump, put the heat pump at index 1, for example `[false, true]` and `[0, 2]` if the EV is idle. Always derive these from measured state for a real replan.
 
