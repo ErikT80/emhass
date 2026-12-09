@@ -1,6 +1,11 @@
 # Changelog
 
-## v0.20.0-ems1 (candidate, not published)
+## v0.20.0-ems2
+
+- Add optional discrete thermal electrical power levels, preserving minimum compressor on-time, thermal ceiling, and discrete constraints in relaxed solves.
+- Keep continuous modulation as the default. Preserve ems1 for rollback.
+
+## v0.20.0-ems1
 
 - Port fleet direction exclusivity and heat-topology minimum on-time to upstream 0.20.0.
 - Retain the upstream private state, signed models and browser guards; expose optional host and framing settings.

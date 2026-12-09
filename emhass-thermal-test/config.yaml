@@ -1,7 +1,7 @@
 name: EMHASS Thermal Test
-description: Isolated EMHASS 0.20.0 with heat-topology minimum on-time and battery fleet direction control
+description: Isolated EMHASS 0.20.0 with heat-topology minimum on-time battery fleet direction control and optional discrete thermal power
 url: https://github.com/ErikT80/emhass
-version: v0.20.0-ems1
+version: v0.20.0-ems2
 slug: emhass-thermal-test
 arch:
   - amd64
