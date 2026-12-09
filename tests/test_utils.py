@@ -3376,6 +3376,131 @@ class TestUtils(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out["def_minimum_on_time"], [3] * original_num + [0, 0])
         self.assertEqual(out["def_minimum_off_time"], [2] * original_num + [0, 0])
 
+    def test_topology_minimum_on_validation_and_flow_order(self):
+        topo = self._hp_booster_extend_topo(extend=False)
+        topo["storage"].append({**topo["storage"][0], "id": "other"})
+        topo["flows"] = [
+            {"from": "booster", "to": "dhw"},
+            {"from": "hp", "to": "other"},
+            {"from": "hp", "to": "dhw"},
+        ]
+        for value in (0, 1, 2, 4):
+            topo["sources"][0]["minimum_on_timesteps"] = value
+            compiled = utils.compile_heat_topology(topo)
+            self.assertEqual(compiled["def_minimum_on_time"], [0, value, value])
+            self.assertEqual(
+                compiled["heat_topology_minimum_on_loads"], [False, value > 0, value > 0]
+            )
+            self.assertEqual(compiled["shared_thermal_tanks"][0]["load_ids"], [0, 2])
+            self.assertEqual(compiled["shared_thermal_tanks"][1]["load_ids"], [1])
+        del topo["sources"][0]["minimum_on_timesteps"]
+        self.assertEqual(utils.compile_heat_topology(topo)["def_minimum_on_time"], [0, 0, 0])
+        for value in (-1, 1.5, True, "4", None, 4.0):
+            topo["sources"][0]["minimum_on_timesteps"] = value
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(
+                    ValueError, r"heat_topology\.sources\[0\]\.minimum_on_timesteps"
+                ),
+            ):
+                utils.compile_heat_topology(topo)
+
+    def test_topology_minimum_on_requires_power_or_semi_continuous(self):
+        topo = self._hp_booster_extend_topo(extend=False)
+        source = topo["sources"][0]
+        source.update(minimum_on_timesteps=4, treat_as_semi_cont=False)
+        for min_power in (None, 0):
+            if min_power is None:
+                source.pop("min_power", None)
+            else:
+                source["min_power"] = min_power
+            with (
+                self.subTest(min_power=min_power),
+                self.assertRaisesRegex(
+                    ValueError, r"heat_topology\.sources\[0\]\.minimum_on_timesteps.*min_power > 0"
+                ),
+            ):
+                utils.compile_heat_topology(topo)
+        source["min_power"] = 440
+        self.assertEqual(utils.compile_heat_topology(topo)["def_minimum_on_time"], [4, 0])
+        source["min_power"] = 0
+        source["treat_as_semi_cont"] = True
+        self.assertEqual(utils.compile_heat_topology(topo)["def_minimum_on_time"], [4, 0])
+        source["treat_as_semi_cont"] = False
+        source["minimum_on_timesteps"] = 0
+        self.assertEqual(utils.compile_heat_topology(topo)["def_minimum_on_time"], [0, 0])
+        del source["minimum_on_timesteps"]
+        self.assertEqual(utils.compile_heat_topology(topo)["def_minimum_on_time"], [0, 0])
+
+    def test_topology_minimum_on_rejects_invalid_power(self):
+        topo = self._hp_booster_extend_topo(extend=False)
+        source = topo["sources"][0]
+        source.update(minimum_on_timesteps=4, treat_as_semi_cont=False)
+        for invalid in (True, None, "invalid", "nan", float("nan"), float("inf"), float("-inf")):
+            source["min_power"] = invalid
+            with (
+                self.subTest(min_power=invalid),
+                self.assertRaisesRegex(
+                    ValueError, r"heat_topology\.sources\[0\]\.minimum_on_timesteps.*min_power"
+                ),
+            ):
+                utils.compile_heat_topology(topo)
+        source["min_power"] = 440
+        for invalid in (True, 0, None, "invalid", float("inf"), float("nan")):
+            source["nominal_power"] = invalid
+            with (
+                self.subTest(nominal_power=invalid),
+                self.assertRaisesRegex(
+                    ValueError, r"heat_topology\.sources\[0\]\.minimum_on_timesteps.*nominal_power"
+                ),
+            ):
+                utils.compile_heat_topology(topo)
+        source["min_power"] = 0
+        source["nominal_power"] = 0
+        source["minimum_on_timesteps"] = 0
+        self.assertEqual(utils.compile_heat_topology(topo)["def_minimum_on_time"], [0, 0])
+        del source["minimum_on_timesteps"]
+        self.assertEqual(utils.compile_heat_topology(topo)["def_minimum_on_time"], [0, 0])
+
+    async def test_topology_minimum_on_runtime_modes(self):
+        for extend in (False, True):
+            for action in ("dayahead-optim", "naive-mpc-optim"):
+                params = await TestUtils.get_test_params()
+                n_user = params["optim_conf"]["number_of_deferrable_loads"]
+                params_json = orjson.dumps(params).decode("utf-8")
+                rh, oc, pc = utils.get_yaml_parse(params_json, logger)
+                topo = self._hp_booster_extend_topo(extend=extend)
+                topo["sources"][0]["minimum_on_timesteps"] = 4
+                runtime = orjson.dumps(
+                    {"heat_topology": topo, "def_minimum_on_time": [2] * (n_user + 5)}
+                ).decode("utf-8")
+                _, _, out, _ = await treat_runtimeparams(
+                    runtime, params_json, rh, oc, pc, action, logger, emhass_conf
+                )
+                expected = ([2] * n_user if extend else []) + [4, 0]
+                self.assertEqual(out["def_minimum_on_time"], expected)
+
+    async def test_topology_minimum_on_missing_elapsed_is_not_padded(self):
+        params = await TestUtils.get_test_params()
+        n_user = params["optim_conf"]["number_of_deferrable_loads"]
+        params_json = orjson.dumps(params).decode("utf-8")
+        rh, oc, pc = utils.get_yaml_parse(params_json, logger)
+        topo = self._hp_booster_extend_topo(extend=True)
+        topo["sources"][0]["minimum_on_timesteps"] = 4
+        runtime = orjson.dumps(
+            {
+                "heat_topology": topo,
+                "def_current_state": [False] * n_user + [True, False],
+                "def_current_on_timesteps": [0] * n_user,
+            }
+        ).decode("utf-8")
+        _, _, out, _ = await treat_runtimeparams(
+            runtime, params_json, rh, oc, pc, "naive-mpc-optim", logger, emhass_conf
+        )
+        self.assertEqual(out["def_current_state"], [False] * n_user + [True, False])
+        self.assertEqual(out["def_current_on_timesteps"], [0] * n_user)
+        self.assertEqual(out["heat_topology_minimum_on_loads"], [False] * n_user + [True, False])
+
     def test_compile_heat_topology_rejects_unusable_series_and_groups(self):
         """Values the optimizer cannot use are rejected at compile (and so at
         save) instead of failing the next run: a non-numeric profile or cost

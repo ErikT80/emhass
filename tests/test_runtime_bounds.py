@@ -1394,6 +1394,30 @@ def _actuated_topology(groups):
     return topology
 
 
+def test_topology_minimum_on_time_obeys_native_bound():
+    topology = _topology(1, extend=False)
+    source = topology["sources"][0]
+    source.update(min_power=440, minimum_on_timesteps=utils.PARAM_BOUNDS["def_minimum_on_time"][2])
+    assert utils.compile_heat_topology(topology)["def_minimum_on_time"] == [
+        source["minimum_on_timesteps"]
+    ]
+    source["minimum_on_timesteps"] += 1
+    with pytest.raises(utils.RuntimeParamError, match="minimum_on_timesteps"):
+        _treat({"heat_topology": topology}, "dayahead-optim", _params_json())
+
+
+@pytest.mark.parametrize("extend", [False, True])
+def test_compiled_topology_minimum_on_time_counts_against_request_budget(extend):
+    topology = _topology(3, extend=extend)
+    for source in topology["sources"]:
+        source.update(min_power=440, minimum_on_timesteps=1440)
+    saved = _params_json(
+        optimization_time_step=1, delta_forecast_daily=1, number_of_deferrable_loads=1
+    )
+    with pytest.raises(utils.RuntimeParamError, match="terms in all"):
+        _treat({"heat_topology": topology}, "dayahead-optim", saved)
+
+
 def test_set_config_counts_a_heat_topologys_groups(web):
     topology = _actuated_topology(17)
     compiled = utils.compile_heat_topology(topology)

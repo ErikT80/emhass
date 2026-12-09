@@ -151,6 +151,59 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "properties": {
+                  "heat_topology": {
+                    "$ref": "#/components/schemas/Config/properties/heat_topology"
+                  },
+                  "def_load_config": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "thermal_source": {
+                          "type": "object",
+                          "properties": {
+                            "allowed_power_levels": {
+                              "type": "array",
+                              "minItems": 2,
+                              "uniqueItems": true,
+                              "items": {
+                                "type": "number",
+                                "minimum": 0
+                              },
+                              "contains": {
+                                "const": 0
+                              },
+                              "description": "Selectable electrical power in watts. Include zero (off) and at least one positive level within the configured electrical limits."
+                            }
+                          }
+                        },
+                        "thermal_battery": {
+                          "type": "object",
+                          "properties": {
+                            "allowed_power_levels": {
+                              "type": "array",
+                              "minItems": 2,
+                              "uniqueItems": true,
+                              "items": {
+                                "type": "number",
+                                "minimum": 0
+                              },
+                              "contains": {
+                                "const": 0
+                              },
+                              "description": "Selectable electrical power in watts. Include zero (off) and at least one positive level within the configured electrical limits."
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "set_battery_fleet_exclusive_direction": {
+                    "type": "boolean",
+                    "description": "Override battery fleet direction exclusivity for this optimization. Omit to use the configured value."
+                  }
+                },
                 "additionalProperties": true
               }
             }
@@ -445,6 +498,59 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "properties": {
+                  "heat_topology": {
+                    "$ref": "#/components/schemas/Config/properties/heat_topology"
+                  },
+                  "def_load_config": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "thermal_source": {
+                          "type": "object",
+                          "properties": {
+                            "allowed_power_levels": {
+                              "type": "array",
+                              "minItems": 2,
+                              "uniqueItems": true,
+                              "items": {
+                                "type": "number",
+                                "minimum": 0
+                              },
+                              "contains": {
+                                "const": 0
+                              },
+                              "description": "Selectable electrical power in watts. Include zero (off) and at least one positive level within the configured electrical limits."
+                            }
+                          }
+                        },
+                        "thermal_battery": {
+                          "type": "object",
+                          "properties": {
+                            "allowed_power_levels": {
+                              "type": "array",
+                              "minItems": 2,
+                              "uniqueItems": true,
+                              "items": {
+                                "type": "number",
+                                "minimum": 0
+                              },
+                              "contains": {
+                                "const": 0
+                              },
+                              "description": "Selectable electrical power in watts. Include zero (off) and at least one positive level within the configured electrical limits."
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "set_battery_fleet_exclusive_direction": {
+                    "type": "boolean",
+                    "description": "Override battery fleet direction exclusivity for this optimization. Omit to use the configured value."
+                  }
+                },
                 "additionalProperties": true
               }
             }
@@ -1607,7 +1713,35 @@
           "heat_topology": {
             "type": "object",
             "title": "Heat topology (graph model)",
-            "description": "Declarative directed graph of heat sources, thermal storage, consumers, and flows. When set, EMHASS compiles this into the flat optim_conf primitives (def_load_config, shared_thermal_tanks, deferrable_load_groups, cost_forecast_per_deferrable_load) automatically. Lets you express hybrid heating setups (gas + heat pump feeding the same DHW + buffer) without hand-rolling the deferrable-load indices. See docs/heat_topology.md for the schema."
+            "description": "Declarative directed graph of heat sources, thermal storage, consumers, and flows. When set, EMHASS compiles this into the flat optim_conf primitives (def_load_config, shared_thermal_tanks, deferrable_load_groups, cost_forecast_per_deferrable_load) automatically. Lets you express hybrid heating setups (gas + heat pump feeding the same DHW + buffer) without hand-rolling the deferrable-load indices. See docs/heat_topology.md for the schema.",
+            "properties": {
+              "sources": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "allowed_power_levels": {
+                      "type": "array",
+                      "minItems": 2,
+                      "uniqueItems": true,
+                      "items": {
+                        "type": "number",
+                        "minimum": 0
+                      },
+                      "contains": {
+                        "const": 0
+                      },
+                      "description": "Selectable electrical power in watts. Include zero (off) and at least one positive level within the configured electrical limits."
+                    },
+                    "minimum_on_timesteps": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "Minimum consecutive ON timesteps for each flow from the source. Requires CVXPY when positive and uses the native minimum-on-time budget."
+                    }
+                  }
+                }
+              }
+            }
           },
           "is_electric_load": {
             "type": "array",
@@ -1762,6 +1896,12 @@
             "title": "Battery identification model maximum age",
             "x-unit": "h",
             "description": "Maximum age in hours before the battery identification estimate is re-fitted from fresh Home Assistant history. If the saved result is older than this value, a new estimate is produced. Set to 0 to force re-fitting on every call. Defaults to 24 hours (1 day). (unit: h)"
+          },
+          "set_battery_fleet_exclusive_direction": {
+            "type": "boolean",
+            "default": false,
+            "title": "Enforce one battery fleet direction per timestep",
+            "description": "When enabled with multiple active batteries, charging and discharging cannot occur in the same timestep. Any battery can remain idle, and the fleet can change direction between timesteps. Defaults to false."
           },
           "set_nocharge_from_grid": {
             "type": "boolean",

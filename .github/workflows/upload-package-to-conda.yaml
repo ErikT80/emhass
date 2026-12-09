@@ -10,6 +10,7 @@ permissions:
 
 jobs:
   build-and-upload:
+    if: github.repository == 'davidusb-geek/emhass'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository

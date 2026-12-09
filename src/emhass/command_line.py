@@ -422,6 +422,8 @@ class OptimizationCache:
         }
         # Optim conf parameters that don't affect problem structure
         # (parameterized via CVXPY Parameters, solver options, or forecast method selection)
+        # minimum_power_of_deferrable_loads is structural: it selects binary logic
+        # and is embedded as a constant in the minimum-power constraint.
         optim_conf_runtime_keys = {
             # Parameterized via CVXPY Parameters
             "operating_hours_of_each_deferrable_load",
@@ -440,7 +442,6 @@ class OptimizationCache:
             # Per-call completed operating timesteps today (issue #983); decrements
             # required_timesteps + target_energy via cp.Parameter (no rebuild on cache hit).
             "def_current_operating_timesteps",
-            "minimum_power_of_deferrable_loads",
             "cost_forecast_per_deferrable_load",
             # shared_thermal_tanks has its own structural hash field above
             "shared_thermal_tanks",
@@ -483,6 +484,13 @@ class OptimizationCache:
                 # Exclude runtime parameters (start_temperature, desired_temperatures) from hash
                 thermal_hash = config_hash(cfg["thermal_battery"], thermal_runtime_keys)
                 load_type = f"thermal_battery:{thermal_hash}"
+                source_cfg = cfg.get("thermal_source") or {}
+                if "allowed_power_levels" in source_cfg or (
+                    source_cfg and "allowed_power_levels" in cfg["thermal_battery"]
+                ):
+                    # A separate source block can supply both levels and the heat ceiling.
+                    source_hash = config_hash(source_cfg, thermal_runtime_keys)
+                    load_type += f":thermal_source:{source_hash}"
             elif "thermal_source" in cfg:
                 # Shared-tank source block (compiled from heat_topology). Its fields
                 # (COP parameters, max_supply_temperature, ...) are baked into the

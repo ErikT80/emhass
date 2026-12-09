@@ -129,6 +129,8 @@ def build_config_component(param_defs: dict, config_defaults: dict) -> dict:
             props[key] = _input_to_schema(
                 param["input"], param, _has_scalar_default(config_defaults, key)
             )
+    if "heat_topology" in props:
+        props["heat_topology"]["properties"] = {"sources": _HEAT_TOPOLOGY_SOURCES}
     return {"type": "object", "properties": props}
 
 
@@ -171,6 +173,37 @@ _PLAN_SCHEMA = _REPO / "docs" / "api" / "v1" / "plan.schema.json"
 _DRY_RUN_SCHEMA = _REPO / "docs" / "api" / "v1" / "dry-run.schema.json"
 _HEALTHZ_SCHEMA = _REPO / "docs" / "api" / "healthz.schema.json"
 _OUT = _REPO / "src" / "emhass" / "static" / "openapi.json"
+
+_ALLOWED_POWER_LEVELS = {
+    "type": "array",
+    "minItems": 2,
+    "uniqueItems": True,
+    "items": {"type": "number", "minimum": 0},
+    "contains": {"const": 0},
+    "description": (
+        "Selectable electrical power in watts. Include zero (off) and at least one positive "
+        "level within the configured electrical limits."
+    ),
+}
+
+_HEAT_TOPOLOGY_SOURCES = {
+    "type": "array",
+    "items": {
+        "type": "object",
+        "properties": {
+            "allowed_power_levels": _ALLOWED_POWER_LEVELS,
+            "minimum_on_timesteps": {
+                "type": "integer",
+                "minimum": 0,
+                "description": (
+                    "Minimum consecutive ON timesteps for each flow from the source. "
+                    "Requires CVXPY when positive and uses the native minimum-on-time budget."
+                ),
+            },
+        },
+    },
+}
+
 
 _PARTICIPANT_API = (
     "https://github.com/davidusb-geek/emhass/blob/master/"
@@ -218,6 +251,33 @@ def build_spec(routes: set | None = None) -> dict:
         "Healthz": _load_json(_HEALTHZ_SCHEMA),
     }
     config_ref = {"$ref": "#/components/schemas/Config"}
+    action_params = {
+        "type": "object",
+        "properties": {
+            "heat_topology": {"$ref": "#/components/schemas/Config/properties/heat_topology"},
+            "def_load_config": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        block: {
+                            "type": "object",
+                            "properties": {"allowed_power_levels": _ALLOWED_POWER_LEVELS},
+                        }
+                        for block in ("thermal_source", "thermal_battery")
+                    },
+                },
+            },
+            "set_battery_fleet_exclusive_direction": {
+                "type": "boolean",
+                "description": (
+                    "Override battery fleet direction exclusivity for this optimization. "
+                    "Omit to use the configured value."
+                ),
+            },
+        },
+        "additionalProperties": True,
+    }
 
     def json_ct(schema: dict) -> dict:
         return {"content": {"application/json": {"schema": schema}}}
@@ -275,7 +335,7 @@ def build_spec(routes: set | None = None) -> dict:
                         "schema": {"type": "string"},
                     }
                 ],
-                "requestBody": json_ct({"type": "object", "additionalProperties": True}),
+                "requestBody": json_ct(action_params),
                 "responses": {
                     "200": {
                         "description": "Optimization plan",
@@ -465,7 +525,7 @@ def build_spec(routes: set | None = None) -> dict:
                         },
                     }
                 ],
-                "requestBody": json_ct({"type": "object", "additionalProperties": True}),
+                "requestBody": json_ct(action_params),
                 "responses": {
                     "200": {
                         "description": "The solver ran; status says how",

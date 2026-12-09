@@ -54,6 +54,7 @@ emhass --action 'dayahead-optim' --config ~/emhass/config.json --runtimeparams '
 The possible dictionary keys to pass data are:
 
 - `shared_thermal_tanks` a list of shared thermal storage objects (several sources feeding one storage), the manual flat alternative to `heat_topology`. Each tank carries `id`, `load_ids` (the deferrable-load indices of its sources), `volume` (m3), `start_temperature`, per-step `min_temperatures` / `max_temperatures`, and optionally `thermal_loss` (kW), `draw_off_demand` (kWh per step), `desired_temperatures`, `overshoot_temperature` and `sense` (`heat` or `cool`). Each load in `load_ids` needs a `def_load_config[k]` entry of the form `{"thermal_source": {...}}` with its conversion: `efficiency` (a fixed factor), or `supply_temperature` or `heating_curve` plus `carnot_efficiency` (a heat pump). This is the schema the `heat_topology` compiler produces; writing a `heat_topology` is usually simpler. When `heat_topology` is also set, the compiled topology replaces this list (with `extend_deferrable_loads: true` the runtime tanks are kept and the topology's tanks appended).
+- `allowed_power_levels` can be set inside a `heat_topology.sources` entry or the corresponding `def_load_config` thermal block. See [Discrete electrical power](heat_topology.md#discrete-electrical-power) for validation, ceiling behavior and the Elga Ace example.
 
 - `shared_tank_start_temperatures` a per-storage start-temperature override keyed by storage id, e.g. `{"dhw": 48.5}`. It is applied after the `heat_topology` compile, so it patches manual and compiled tanks alike: the per-run equivalent of `soc_init` or `heater_start_temperatures` for an MPC loop that reads a live tank temperature sensor. Unknown ids and non-numeric values are ignored with a warning.
 
@@ -334,6 +335,8 @@ The three SOC requests are not equally binding:
 - `soc_floor` is a **soft** minimum over a stretch of steps. Starting below it does not by itself require the plan to restore the requested level. See [Holding a SOC reserve](#holding-a-soc-reserve-over-part-of-the-horizon-naive-mpc-optim).
 
 These describe the plan. Whether the battery follows it depends on your hardware and automations.
+
+- `set_battery_fleet_exclusive_direction` overrides the configured [battery fleet direction setting](config.md#optimization-configuration-parameters) for one optimization. Pass JSON `true` to forbid charging and discharging in the same timestep across multiple active batteries, or `false` to allow independent directions. Omit the key to use the configuration file value.
 
 ### Requiring an intermediate battery SOC target (naive-mpc-optim)
 
