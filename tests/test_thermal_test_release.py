@@ -22,7 +22,7 @@ HORIZON = 48
 PATH = "/api/v1/dry-run/naive-mpc-optim"
 
 
-@pytest.mark.parametrize("mode", ["disabled", "enabled", "relaxed"])
+@pytest.mark.parametrize("mode", ["disabled", "enabled", "relaxed", "discrete", "discrete-relaxed"])
 def test_authenticated_15_minute_battery_and_heat_mpc(mode, monkeypatch):
     source = {
         "id": "heat_pump",
@@ -35,9 +35,16 @@ def test_authenticated_15_minute_battery_and_heat_mpc(mode, monkeypatch):
     }
     if mode != "disabled":
         source["minimum_on_timesteps"] = 4
+    discrete = mode.startswith("discrete")
+    relaxed = mode.endswith("relaxed")
+    if discrete:
+        source.update(
+            nominal_power=1130, max_thermal_power=6800, allowed_power_levels=[0, 440, 1130]
+        )
+    horizon = 16 if discrete else HORIZON
 
     body = {
-        "prediction_horizon": HORIZON,
+        "prediction_horizon": horizon,
         "set_use_battery": True,
         "number_of_batteries": 2,
         "inverter_is_hybrid": False,
@@ -71,6 +78,13 @@ def test_authenticated_15_minute_battery_and_heat_mpc(mode, monkeypatch):
         "load_cost_forecast": [0.37] * 12 + [-0.04] * 12 + [0.18] * 12 + [0.42] * 12,
         "prod_price_forecast": [0.05] * HORIZON,
     }
+    if discrete:
+        # A short negative-price block exercises both battery directions and
+        # the compressor without making this API regression a benchmark.
+        body["load_cost_forecast"] = [0.37] * 4 + [-0.04] * 6 + [0.42] * 6
+        body["pv_power_forecast"] = [max(0, 2200 - 400 * abs(i - 8)) for i in range(horizon)]
+        for key in ("outdoor_temperature_forecast", "load_power_forecast", "prod_price_forecast"):
+            body[key] = body[key][:horizon]
 
     def configure(params):
         params["retrieve_hass_conf"]["optimization_time_step"] = 15
@@ -98,7 +112,7 @@ def test_authenticated_15_minute_battery_and_heat_mpc(mode, monkeypatch):
 
         retry = (
             patch.object(Optimization, "_needs_relaxed_retry", return_value=True)
-            if mode == "relaxed"
+            if relaxed
             else nullcontext()
         )
         api_auth.reset()
@@ -118,8 +132,8 @@ def test_authenticated_15_minute_battery_and_heat_mpc(mode, monkeypatch):
 
     assert answer["dry_run"] and answer["status"] == "ok", answer["errors"]
     plan = answer["plan"]
-    assert len(plan) == HORIZON
-    status = "Optimal (Relaxed)" if mode == "relaxed" else "Optimal"
+    assert len(plan) == horizon
+    status = "Optimal (Relaxed)" if relaxed else "Optimal"
     assert {row["optim_status"] for row in plan} == {status}
     power = np.array([[row["P_batt_0"], row["P_batt_1"]] for row in plan])
     opposite = (power > 0.01).any(axis=1) & (power < -0.01).any(axis=1)
@@ -128,12 +142,14 @@ def test_authenticated_15_minute_battery_and_heat_mpc(mode, monkeypatch):
         assert not opposite.any()
 
     heat = np.array([row["P_deferrable0"] for row in plan])
-    if mode == "enabled":
+    if discrete:
+        assert set(heat) <= {0, 440, 1130}
+    if mode == "enabled" or discrete:
         on = heat > 0.01
         assert on[:2].all()  # two completed steps plus two scheduled steps
         assert (heat[on] >= 439.99).all()
         for start in np.flatnonzero(on[1:] & ~on[:-1]) + 1:
-            assert start + 4 <= HORIZON and on[start : start + 4].all()
+            assert start + 4 <= horizon and on[start : start + 4].all()
     elif mode == "relaxed":
         assert any("does not guarantee heat topology minimum ON" in w for w in answer["warnings"])
 

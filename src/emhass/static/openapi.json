@@ -155,6 +155,50 @@
                   "heat_topology": {
                     "$ref": "#/components/schemas/Config/properties/heat_topology"
                   },
+                  "def_load_config": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "thermal_source": {
+                          "type": "object",
+                          "properties": {
+                            "allowed_power_levels": {
+                              "type": "array",
+                              "minItems": 2,
+                              "uniqueItems": true,
+                              "items": {
+                                "type": "number",
+                                "minimum": 0
+                              },
+                              "contains": {
+                                "const": 0
+                              },
+                              "description": "Selectable electrical power in watts. Include zero (off) and at least one positive level within the configured electrical limits."
+                            }
+                          }
+                        },
+                        "thermal_battery": {
+                          "type": "object",
+                          "properties": {
+                            "allowed_power_levels": {
+                              "type": "array",
+                              "minItems": 2,
+                              "uniqueItems": true,
+                              "items": {
+                                "type": "number",
+                                "minimum": 0
+                              },
+                              "contains": {
+                                "const": 0
+                              },
+                              "description": "Selectable electrical power in watts. Include zero (off) and at least one positive level within the configured electrical limits."
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
                   "set_battery_fleet_exclusive_direction": {
                     "type": "boolean",
                     "description": "Override battery fleet direction exclusivity for this optimization. Omit to use the configured value."
@@ -457,6 +501,50 @@
                 "properties": {
                   "heat_topology": {
                     "$ref": "#/components/schemas/Config/properties/heat_topology"
+                  },
+                  "def_load_config": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "thermal_source": {
+                          "type": "object",
+                          "properties": {
+                            "allowed_power_levels": {
+                              "type": "array",
+                              "minItems": 2,
+                              "uniqueItems": true,
+                              "items": {
+                                "type": "number",
+                                "minimum": 0
+                              },
+                              "contains": {
+                                "const": 0
+                              },
+                              "description": "Selectable electrical power in watts. Include zero (off) and at least one positive level within the configured electrical limits."
+                            }
+                          }
+                        },
+                        "thermal_battery": {
+                          "type": "object",
+                          "properties": {
+                            "allowed_power_levels": {
+                              "type": "array",
+                              "minItems": 2,
+                              "uniqueItems": true,
+                              "items": {
+                                "type": "number",
+                                "minimum": 0
+                              },
+                              "contains": {
+                                "const": 0
+                              },
+                              "description": "Selectable electrical power in watts. Include zero (off) and at least one positive level within the configured electrical limits."
+                            }
+                          }
+                        }
+                      }
+                    }
                   },
                   "set_battery_fleet_exclusive_direction": {
                     "type": "boolean",
@@ -1632,6 +1720,19 @@
                 "items": {
                   "type": "object",
                   "properties": {
+                    "allowed_power_levels": {
+                      "type": "array",
+                      "minItems": 2,
+                      "uniqueItems": true,
+                      "items": {
+                        "type": "number",
+                        "minimum": 0
+                      },
+                      "contains": {
+                        "const": 0
+                      },
+                      "description": "Selectable electrical power in watts. Include zero (off) and at least one positive level within the configured electrical limits."
+                    },
                     "minimum_on_timesteps": {
                       "type": "integer",
                       "minimum": 0,

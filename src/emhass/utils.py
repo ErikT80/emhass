@@ -910,6 +910,93 @@ HEAT_TOPOLOGY_KEYS = frozenset(
 )
 
 
+def _validate_power_levels(levels, minimum, nominal, field):
+    if not isinstance(levels, list) or not all(_is_real_number(level) for level in levels):
+        raise RuntimeParamError(f"{field} must be a list of finite numbers in watts")
+    if any(level < 0 for level in levels) or len(set(levels)) != len(levels):
+        raise RuntimeParamError(f"{field} must contain unique, non-negative levels")
+    if 0 not in levels or not any(level > 0 for level in levels):
+        raise RuntimeParamError(f"{field} requires 0 (off) and at least one positive level")
+    if (
+        not _is_real_number(minimum)
+        or not _is_real_number(nominal)
+        or minimum < 0
+        or any(not minimum <= level <= nominal for level in levels if level > 0)
+    ):
+        raise RuntimeParamError(
+            f"{field}: positive levels must be between minimum and scalar nominal electrical "
+            f"power ({minimum!r} to {nominal!r} W)"
+        )
+    return tuple(sorted(float(level) for level in levels))
+
+
+def thermal_discrete_power_levels(optim_conf, min_powers=None):
+    """Validate nested discrete thermal power configuration and return levels by load."""
+    levels_by_load = {}
+    configs = optim_conf.get("def_load_config") or []
+    nominal = optim_conf.get("nominal_power_of_deferrable_loads") or []
+    if min_powers is None:
+        min_powers = optim_conf.get("minimum_power_of_deferrable_loads") or []
+    single_constant = optim_conf.get("set_deferrable_load_single_constant") or []
+    electric = optim_conf.get("is_electric_load") or []
+    tanks = optim_conf.get("shared_thermal_tanks") or []
+    for k, cfg in enumerate(configs):
+        if not isinstance(cfg, dict):
+            continue
+        configured = [
+            (name, block["allowed_power_levels"])
+            for name, block in cfg.items()
+            if isinstance(block, dict) and "allowed_power_levels" in block
+        ]
+        if "allowed_power_levels" in cfg:
+            raise RuntimeParamError(
+                f"def_load_config[{k}].allowed_power_levels belongs inside a thermal source block"
+            )
+        if not configured:
+            continue
+        name, levels = configured[0]
+        field = f"def_load_config[{k}].{name}.allowed_power_levels"
+        tank_count = sum(k in (tank.get("load_ids") or []) for tank in tanks)
+        if (
+            len(configured) != 1
+            or name not in ("thermal_source", "thermal_battery")
+            or "thermal_config" in cfg
+            or tank_count > 1
+            or (not tank_count and "thermal_battery" not in cfg)
+        ):
+            raise RuntimeParamError(
+                f"{field} requires one definition on a thermal_battery or a source feeding one tank"
+            )
+        if k >= optim_conf["number_of_deferrable_loads"] or k >= len(nominal):
+            raise RuntimeParamError(f"{field} has no matching deferrable load and nominal power")
+        source_id = (cfg.get("thermal_source") or cfg.get("thermal_battery") or {}).get("source_id")
+        if source_id is not None and any(
+            j != k
+            and isinstance(other, dict)
+            and (other.get("thermal_source") or other.get("thermal_battery") or {}).get("source_id")
+            == source_id
+            for j, other in enumerate(configs)
+        ):
+            raise RuntimeParamError(f"{field} requires exactly one load for this source_id")
+        if (k < len(single_constant) and single_constant[k]) or (
+            k < len(electric) and not electric[k]
+        ):
+            raise RuntimeParamError(
+                f"{field} requires an electric load without single-constant scheduling"
+            )
+        if optim_conf.get("optimization_backend") not in (None, "cvxpy"):
+            raise RuntimeParamError(f"{field} requires the CVXPY optimization backend")
+        if tank_count and str(optim_conf.get("cop_solver", "static")).strip().lower() in (
+            "auto",
+            "dp",
+        ):
+            raise RuntimeParamError(f"{field} requires cop_solver=static for shared thermal tanks")
+        levels_by_load[k] = _validate_power_levels(
+            levels, min_powers[k] if k < len(min_powers) else 0, nominal[k], field
+        )
+    return levels_by_load
+
+
 def compile_heat_topology(topology: dict) -> dict:
     """Compile a heat-topology graph descriptor into flat optim_conf fields.
 
@@ -980,7 +1067,7 @@ def compile_heat_topology(topology: dict) -> dict:
         if value == 0:
             continue
         fields = ["nominal_power"]
-        if not src.get("treat_as_semi_cont", True):
+        if not src.get("treat_as_semi_cont", True) and "allowed_power_levels" not in src:
             fields.append("min_power")
         for power_field in fields:
             power = _bound_number(src.get(power_field, 0))
@@ -1046,6 +1133,16 @@ def compile_heat_topology(topology: dict) -> dict:
                 f"heat_topology.flows[{i}].from='{f.get('from')}' does not match any "
                 "source.id or storage.id"
             )
+
+    for i, src in enumerate(sources):
+        if "allowed_power_levels" not in src:
+            continue
+        field = f"heat_topology.sources[{i}].allowed_power_levels"
+        _validate_power_levels(
+            src["allowed_power_levels"], src.get("min_power", 0), src.get("nominal_power", 0), field
+        )
+        if sum(flow["from"] == src["id"] for flow in source_flows) != 1:
+            raise RuntimeParamError(f"{field} requires exactly one source-to-storage flow")
 
     # Validate consumers target real storage
     for i, c in enumerate(consumers):
@@ -1182,7 +1279,15 @@ def compile_heat_topology(topology: dict) -> dict:
         target_storage = sto_by_id.get(f["to"], {})
         if "comfort_sense" in target_storage:
             source_block["sense"] = str(target_storage["comfort_sense"]).lower()
-        is_electric_load.append(bool(src.get("electric", type_is_electric.get(src_type, True))))
+        electric = bool(src.get("electric", type_is_electric.get(src_type, True)))
+        is_electric_load.append(electric)
+        if "allowed_power_levels" in src:
+            if not electric:
+                raise RuntimeParamError(
+                    f"heat_topology.sources[{src['id']}].allowed_power_levels requires "
+                    "an electric source"
+                )
+            source_block["allowed_power_levels"] = src["allowed_power_levels"]
         # Optional per-source temperature ceiling: this source may only add heat
         # while the shared tank is at or below this temperature (e.g. a heat pump
         # limited to its supply/condenser temperature). A source without it (e.g.
@@ -4705,6 +4810,7 @@ async def treat_runtimeparams(
     check_deferrable_load_groups(
         optim_conf, plant_conf, config_file=False, error_cls=RuntimeParamError, logger=logger
     )
+    thermal_discrete_power_levels(optim_conf)
 
     # Serialize the final params
     params = orjson.dumps(params, default=str).decode()
@@ -8835,6 +8941,7 @@ async def build_params(
     # config-build time. treat_runtimeparams re-runs the same idempotent helper
     # once runtime overrides are merged.
     params["optim_conf"] = canonicalize_capacity_charge_config(params["optim_conf"], logger)
+    thermal_discrete_power_levels(params["optim_conf"])
 
     return params
 

@@ -174,11 +174,24 @@ _DRY_RUN_SCHEMA = _REPO / "docs" / "api" / "v1" / "dry-run.schema.json"
 _HEALTHZ_SCHEMA = _REPO / "docs" / "api" / "healthz.schema.json"
 _OUT = _REPO / "src" / "emhass" / "static" / "openapi.json"
 
+_ALLOWED_POWER_LEVELS = {
+    "type": "array",
+    "minItems": 2,
+    "uniqueItems": True,
+    "items": {"type": "number", "minimum": 0},
+    "contains": {"const": 0},
+    "description": (
+        "Selectable electrical power in watts. Include zero (off) and at least one positive "
+        "level within the configured electrical limits."
+    ),
+}
+
 _HEAT_TOPOLOGY_SOURCES = {
     "type": "array",
     "items": {
         "type": "object",
         "properties": {
+            "allowed_power_levels": _ALLOWED_POWER_LEVELS,
             "minimum_on_timesteps": {
                 "type": "integer",
                 "minimum": 0,
@@ -186,7 +199,7 @@ _HEAT_TOPOLOGY_SOURCES = {
                     "Minimum consecutive ON timesteps for each flow from the source. "
                     "Requires CVXPY when positive and uses the native minimum-on-time budget."
                 ),
-            }
+            },
         },
     },
 }
@@ -242,6 +255,19 @@ def build_spec(routes: set | None = None) -> dict:
         "type": "object",
         "properties": {
             "heat_topology": {"$ref": "#/components/schemas/Config/properties/heat_topology"},
+            "def_load_config": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        block: {
+                            "type": "object",
+                            "properties": {"allowed_power_levels": _ALLOWED_POWER_LEVELS},
+                        }
+                        for block in ("thermal_source", "thermal_battery")
+                    },
+                },
+            },
             "set_battery_fleet_exclusive_direction": {
                 "type": "boolean",
                 "description": (

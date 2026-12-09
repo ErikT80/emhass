@@ -81,6 +81,7 @@ watts of source input:
 | `max_supply_temperature` | Optional hard ceiling (degrees Celsius) on the storage temperature this source can heat into. A number, or a per-timestep list (a short list is extended with its last value). |
 | `overshoot_temperature` | Optional threshold (degrees Celsius): with the storage's desired temperature set, this source stops beyond it (see below). Overrides the storage-level `overshoot_temperature`. |
 | `max_thermal_power` | Optional hard ceiling (W) on a heat pump's delivered heat, `COP * electrical power`. A number. |
+| `allowed_power_levels` | Optional electrical setpoints in W, including 0 for off. See [Discrete electrical power](#discrete-electrical-power). |
 | `startup_penalty` | Optional penalty per off-to-on switch, to discourage short cycling; default `0`. Each start costs `startup_penalty × nominal_power (kW) × electricity price × step length (h)`, priced at the electricity tariff even for a fuel source on its own `cost_track`. |
 | `max_startups` | Optional hard limit on the number of starts over the horizon; default `0` (no limit). |
 
@@ -172,9 +173,8 @@ entire minimum duration fits in the horizon. An already-running flow's
 remainder is limited by the horizon and operating-window end; availability or
 a satisfied target can release it. Comfort limits and `max_thermal_power` can
 prevent a start or make the model infeasible. On MILP failure EMHASS may return
-`Optimal (Relaxed)`: its relaxed on/off variables do not guarantee the minimum
-duration or the electrical minimum, so do not treat that status as a verified
-compressor schedule. Actual device safety protections and controls always
+`Optimal (Relaxed)`. Loads without discrete power can lose their minimum duration
+or electrical minimum in that retry. Actual device safety protections and controls always
 remain authoritative. A source feeding multiple storages is modeled as one
 load per flow; switching flows can start a new modeled run even if the physical
 compressor stays ON. Unit-wide tracking would require additional modeling.
@@ -191,6 +191,91 @@ Source type controls electric-balance membership by default:
 
 An explicit `electric: true` or `electric: false` overrides the default. This
 keeps a gas boiler's fuel input out of the household electric power balance.
+
+#### Discrete electrical power
+
+Set `allowed_power_levels` on an electric source that feeds one storage through
+one flow. Include `0` for off and at least one positive level. Entries are
+finite numbers in watts, may appear in any order, and must be unique and
+non-negative. Each positive level is within the inclusive `min_power` and
+`nominal_power` limits. The optimizer can choose any feasible level at each
+timestep. The same field works in saved `heat_topology` and in the
+`heat_topology` object sent with an MPC request. For flat configurations use
+`def_load_config[k].thermal_source` for a source feeding a tank, or
+`def_load_config[k].thermal_battery` for a standalone thermal battery.
+
+This setting supplies the source's power equation in both modulating and
+semi-continuous modes. The selected mode still controls the existing overshoot
+rule. Discrete operation requires CVXPY. Sequence profiles, single-constant
+scheduling, and splitting a discrete source across multiple stores are
+unsupported. Shared tanks using discrete power require `cop_solver: static`
+(the default), which still recalculates the weather-dependent COP. Omit the
+field to restore the previous power model.
+
+For sorted levels `p[0] = 0 < p[1] < ...`, the existing compressor ON binary
+is the first selector, and each higher selector can be on only if the
+preceding one is on. Electrical power is the sum of the selected successive
+increments `p[i] - p[i-1]`. Off plus one positive level uses the existing
+binary alone. On/off feedback, minimum on-time, startup penalties and startup
+limits use the common ON state, so switching between positive setpoints
+continues the same run.
+
+At each timestep the modeled heat for a level is
+`min(COP[t] * p[i], max_thermal_power)` when a thermal ceiling is configured.
+The model applies the successive increments of this precomputed heat to the
+same selectors as electrical power. This fixes delivered heat for each
+selected level and preserves the existing thermal delay or inertia and the
+comfort constraints. When capped, the model consumes the entire electrical
+setpoint at a lower effective delivered-heat ratio. This assumes the equipment
+can draw the requested electrical power while delivered heat saturates at the
+ceiling. Disabling capped levels instead would treat those states as physically
+unavailable, which could leave too little heat for comfort or conflict with an
+ongoing minimum-on obligation. Either approach can be modeled linearly.
+
+The standalone thermal battery refreshes the heat coefficients through CVXPY
+parameters. Shared tanks retain their weather-dependent problem rebuild.
+Changing the level configuration triggers a new problem in either case. The
+relaxed retry keeps the discrete source's level and operating-state constraints
+and can still relax eligible unrelated loads. A failed solve produces a
+failure status and leaves the previous structured plan available. The
+structured plan and result DataFrame report configured setpoints exactly
+after checking the solver's selectors and power equation. Home Assistant's
+sensor display retains its existing two-decimal precision.
+
+##### Elga Ace example
+
+Use the following source on the existing `elga → living` flow. Send the live
+building temperature, comfort series, prior heat and elapsed compressor
+state through the usual MPC fields. At 15 minutes per timestep, four ON
+timesteps cover 60 minutes.
+
+```yaml
+optimization_time_step: 15
+heat_topology:
+  extend_deferrable_loads: true
+  sources:
+    - id: elga
+      type: heatpump
+      nominal_power: 1130
+      min_power: 440
+      treat_as_semi_cont: false
+      supply_temperature: 30.0
+      carnot_efficiency: 0.444
+      max_thermal_power: 6800
+      minimum_on_timesteps: 4
+      allowed_power_levels: [0, 440, 1130]
+  storage:
+    - id: living
+      thermal_mass: 26.07
+      loss_coefficient: 0.1543
+      thermal_inertia: 0.5
+      start_temperature: 20.2
+      min_temperatures: [19.3]
+      max_temperatures: [21.0]
+  flows:
+    - from: elga
+      to: living
+```
 
 #### Temperature-dependent COP refinement (`cop_solver`)
 
@@ -236,7 +321,8 @@ those flows together, so their combined delivered heat stays within it.
 A semi-continuous source runs on/off at one power level. For a capped source
 that level becomes `min(nominal_power, max_thermal_power / COP)` per step, as a
 real unit at its thermal ceiling runs flat-out against whichever limit binds.
-The COP refinement (`cop_solver`) respects the cap as well.
+The COP refinement (`cop_solver`) respects the cap as well. Discrete power
+uses the [per-level heat ceiling](#discrete-electrical-power) described above.
 
 A capped source (semi-continuous or continuous) with a nonzero `min_power`
 cannot run at steps where `COP * min_power` exceeds `max_thermal_power`

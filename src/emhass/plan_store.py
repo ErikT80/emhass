@@ -37,7 +37,12 @@ def serialize(opt_res: pd.DataFrame) -> list[dict]:
     # to_json handles Timestamp -> ISO and NaN -> null; json.loads gives clean dicts.
     df = opt_res.copy()
     df.index.name = "timestamp"  # guarantee the reset_index column is 'timestamp', not 'index'
-    return json.loads(df.reset_index().to_json(orient="records", date_format="iso"))
+    records = json.loads(df.reset_index().to_json(orient="records", date_format="iso"))
+    # pandas limits JSON float precision. Keep configured dispatch setpoints exact.
+    for column in df.attrs.get("discrete_power_columns", ()):
+        for row, value in zip(records, df[column].tolist(), strict=True):
+            row[column] = value
+    return records
 
 
 def record(

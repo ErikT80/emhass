@@ -2855,6 +2855,11 @@ class Optimization:
                 # flat value for constant-efficiency sources like gas boilers).
                 heatpump_cops = utils.resolve_thermal_battery_cop(hc, outdoor_temp, length=n)
                 params["heatpump_cops"].value = np.array(heatpump_cops)
+                discrete_heat = getattr(self, "_discrete_heat_increments", {}).get(k)
+                if discrete_heat is not None:
+                    discrete_heat.value = self._capped_heat_increments(
+                        k, heatpump_cops, self._get_load_source_config(k)["max_thermal_power"]
+                    )
 
                 # A cache hit re-values the COP but cannot re-add constraints, so the
                 # semi-continuous ON level (built as min(nominal, cap/COP)) has to
@@ -5675,6 +5680,11 @@ class Optimization:
         )
         return max(THERMAL_FREE_GAIN_RELIEF, float(breach) * 1.5 + 10.0)
 
+    def _capped_heat_increments(self, k, cops, cap):
+        levels = np.asarray(self._discrete_levels[k])
+        heat = np.minimum(levels[:, None] * np.asarray(cops), float(cap))
+        return np.diff(heat, axis=0)
+
     def _add_thermal_battery_constraints(self, constraints, k, data_opt, p_load):
         """
         Handle constraints for thermal battery loads (Vectorized, Legacy Match).
@@ -6007,6 +6017,7 @@ class Optimization:
         # other source-side fields (`thermal_source`, legacy fallback `thermal_battery`),
         # exactly where the shared-tank builder reads it.
         thermal_cap = self._get_load_source_config(k).get("max_thermal_power")
+        delivered_power = cp.multiply(heatpump_cops, p_deferrable)
         if thermal_cap is not None:
             thermal_cap = float(thermal_cap)
             # A NaN cap would pass `<= 0` and then crash CVXPY when it reaches the
@@ -6022,22 +6033,25 @@ class Optimization:
             # _add_shared_thermal_tank_constraints: `heatpump_cops` is a cp.Parameter
             # on a parameterised load and a constant array on the fallback path, so
             # parameter * variable <= const survives a cache hit unchanged.
-            constraints.append(cp.multiply(heatpump_cops, p_deferrable) <= thermal_cap)
             cop_vals = np.asarray(
                 heatpump_cops.value if hasattr(heatpump_cops, "value") else heatpump_cops,
                 dtype=float,
             )
-            # A semi-continuous member runs at p == ON_level * bin with the ON level
-            # defaulting to nominal; a binding cap would leave OFF as the only feasible
-            # state and the source would be silently abandoned. The level has to come
-            # down to min(nominal, cap/COP) - but this builder runs before the load
-            # loop creates that Parameter, so record the cap here and let the
-            # semi-continuous block apply it. update_thermal_params re-applies it when
-            # a cache hit re-values the COP.
-            self._thermal_cap_by_load[k] = (thermal_cap, cop_vals)
-            self._warn_capped_level_below_min_power(
-                "Thermal battery load", k, cop_vals, thermal_cap, required_len
-            )
+            if k in self._discrete_states:
+                increments = self._discrete_heat_increments.get(k)
+                values = self._capped_heat_increments(k, cop_vals, thermal_cap)
+                if increments is None:
+                    increments = cp.Parameter(values.shape, nonneg=True, name=f"heat_levels_{k}")
+                    self._discrete_heat_increments[k] = increments
+                increments.value = values
+                delivered_power = cp.sum(cp.multiply(increments, self._discrete_states[k]), axis=0)
+            else:
+                constraints.append(delivered_power <= thermal_cap)
+                # The semi-continuous ON level is built later and must track cap/COP.
+                self._thermal_cap_by_load[k] = (thermal_cap, cop_vals)
+                self._warn_capped_level_below_min_power(
+                    "Thermal battery load", k, cop_vals, thermal_cap, required_len
+                )
 
         # Thermal inertia: first-order low-pass filter on heat input
         tau_hours = float(hc.get("thermal_inertia_time_constant", 0.0) or 0.0)
@@ -6100,7 +6114,7 @@ class Optimization:
                 constraints.append(q_input[0] == q_input_start)
 
             # Raw heat input: COP * P_hp / 1000 * dt (kWh thermal per timestep)
-            raw_heat = cp.multiply(heatpump_cops[:-1], p_deferrable[:-1]) / 1000 * self.time_step
+            raw_heat = delivered_power[:-1] / 1000 * self.time_step
 
             # First-order low-pass filter
             constraints.append(q_input[1:] == q_input[:-1] + alpha * (raw_heat - q_input[:-1]))
@@ -6129,8 +6143,7 @@ class Optimization:
                 == predicted_temp_thermal[:-1]
                 + conversion
                 * (
-                    sense_coeff
-                    * (cp.multiply(heatpump_cops[:-1], p_deferrable[:-1]) / 1000 * self.time_step)
+                    sense_coeff * (delivered_power[:-1] / 1000 * self.time_step)
                     - thermal_balance[:-1]
                     - thermal_losses[:-1]
                 )
@@ -6792,12 +6805,22 @@ class Optimization:
         # thermal_inertia the heat from L steps earlier is what moves T[t+1].
         L = lag_steps
 
+        discrete_heat = {}
+        for k, cops, cap in zip(load_ids, cop_arrays, source_thermal_caps, strict=True):
+            if k in self._discrete_states and cap is not None:
+                increments = self._capped_heat_increments(k, cops, cap)
+                discrete_heat[k] = cp.sum(cp.multiply(increments, self._discrete_states[k]), axis=0)
+
+        def _source_heat(k, cops, steps):
+            if k in discrete_heat:
+                return discrete_heat[k][steps]
+            return cp.multiply(cops[steps], self.vars["p_deferrable"][k][steps])
+
         def _raw_heat(upper):
-            total = 0
-            for k, cops in zip(load_ids, cop_arrays):
-                p_k = self.vars["p_deferrable"][k]
-                total = total + cp.multiply(cops[:upper], p_k[:upper]) / 1000 * self.time_step
-            return total
+            return sum(
+                _source_heat(k, cops, slice(None, upper)) / 1000 * self.time_step
+                for k, cops in zip(load_ids, cop_arrays, strict=True)
+            )
 
         # Net tank->tank transfer per step (kWh): +inflow (this tank is a 'to'),
         # -outflow (this tank is a 'from'). Length required_len-1; zeros if none.
@@ -7094,14 +7117,11 @@ class Optimization:
         arrive = required_len - 1 - L
         heat_last = 0
         end_step_span = 0.0
-        for j, cops in zip(load_ids, cop_arrays):
+        for j, cops in zip(load_ids, cop_arrays, strict=True):
             # A DP-refinable heat pump's COP is a cp.Parameter that the
             # refinement re-values, so it stays symbolic here.
             if arrive >= 0:
-                heat_last = (
-                    heat_last
-                    + cops[arrive] * self.vars["p_deferrable"][j][arrive] / 1000 * self.time_step
-                )
+                heat_last = heat_last + _source_heat(j, cops, arrive) / 1000 * self.time_step
             end_step_span += float(_nominal(j)) * _cop_upper_bound(cops) / 1000 * self.time_step
         if loss_coefficient is not None:
             loss_last = (
@@ -7140,7 +7160,7 @@ class Optimization:
         # parameter/const * variable <= const is affine - so the cap re-applies
         # with the refined COP on any DP re-solve.
         for k, thermal_cap, cops in zip(load_ids, source_thermal_caps, cop_arrays):
-            if thermal_cap is None:
+            if thermal_cap is None or k in self._discrete_states:
                 continue
             p_k = self.vars["p_deferrable"][k]
             constraints.append(cp.multiply(cops, p_k) <= float(thermal_cap))
@@ -7926,6 +7946,23 @@ class Optimization:
         # and again by the is_thermal_battery check below.
         shared_tank_membership = self._load_shared_tank_membership()
 
+        if not getattr(self, "_relaxed_rebuild", False):
+            self._discrete_states = {}
+            self._discrete_heat_increments = {}
+            for k, levels in getattr(self, "_discrete_levels", {}).items():
+                on = cp.reshape(p_def_bin2[k], (1, n), order="C")
+                if len(levels) == 2:
+                    self._discrete_states[k] = on
+                else:
+                    higher = cp.Variable((len(levels) - 2, n), boolean=True, name=f"levels_{k}")
+                    self._discrete_states[k] = cp.vstack([on, higher])
+        for k, states in self._discrete_states.items():
+            # Row zero is the compressor ON state. Each higher row can only
+            # turn on if the preceding row is on, so the increments telescope.
+            if states.shape[0] > 1:
+                constraints.append(states[1:] <= states[:-1])
+            constraints.append(p_deferrable[k] == np.diff(self._discrete_levels[k]) @ states)
+
         # Initialize max cost vector
         max_cost = self.optim_conf.get(
             "deferrable_load_max_cost", [0.0] * self.optim_conf["number_of_deferrable_loads"]
@@ -8182,6 +8219,7 @@ class Optimization:
 
             is_semi_cont = self.optim_conf["treat_deferrable_load_as_semi_cont"][k]
             is_single_const = self.optim_conf["set_deferrable_load_single_constant"][k]
+            is_discrete = k in self._discrete_states
             has_min_power = min_power_of_deferrable_loads[k] > 0
             has_startup_penalty = (
                 "set_deferrable_startup_penalty" in self.optim_conf
@@ -8195,6 +8233,7 @@ class Optimization:
                 or is_single_const
                 or has_min_power
                 or has_startup_penalty
+                or is_discrete
             )
             # A standard semi-continuous load with an energy target may need one
             # fractional remainder step (issue #1105). Sequence and thermal loads have
@@ -8214,7 +8253,7 @@ class Optimization:
                     constraints.append(p_def_start[k] <= self.param_load_active[k])
 
                 # Minimum Power (if active)
-                if has_min_power:
+                if has_min_power and not is_discrete:
                     # The remainder step runs at the ON level for part of the step; its
                     # step average may be below the minimum power, so only full steps count.
                     min_power_bin = p_def_bin1[k] if has_remainder else p_def_bin2[k]
@@ -8224,7 +8263,8 @@ class Optimization:
 
                 # Status consistency: P_def <= M * Bin2
                 # Use the Dynamic M calculated above (Critical for performance)
-                constraints.append(p_deferrable[k] <= M * p_def_bin2[k])
+                if not is_discrete:
+                    constraints.append(p_deferrable[k] <= M * p_def_bin2[k])
 
                 # Startup Detection: Start[t] >= Bin[t] - Bin[t-1]
                 # Uses parameterized current state to allow warm-starting
@@ -8237,7 +8277,7 @@ class Optimization:
                 # in steps where the load stays off. Only a priced start needs it:
                 # without a penalty it leaves the optimum unchanged, and on problems
                 # with many semi-continuous loads it can slow the solver down a lot.
-                if has_startup_penalty:
+                if has_startup_penalty or is_discrete:
                     constraints.append(p_def_start[k] <= p_def_bin2[k])
 
                 # Startup Limit: Start[t] + Bin[t-1] <= 1
@@ -8421,7 +8461,7 @@ class Optimization:
                     # limit binds. With a plain nominal equality, a binding cap
                     # (cap/COP < nominal) would make OFF the only feasible state
                     # and silently abandon the source.
-                    if is_semi_cont:
+                    if is_semi_cont and not is_discrete:
                         nominal = self.optim_conf["nominal_power_of_deferrable_loads"][k]
                         on_level = cp.Parameter(
                             n,
@@ -8804,6 +8844,7 @@ class Optimization:
         q_inputs=None,
         transfer_vars=None,
         p_pv_plants=None,
+        discrete_dispatch=None,
     ):
         """Build the final results DataFrame (Vectorized extraction).
 
@@ -8859,8 +8900,13 @@ class Optimization:
 
         # Deferrable Loads
         p_def_sum = np.zeros(self.num_timesteps)
+        discrete_dispatch = discrete_dispatch or {}
         for k in range(self.optim_conf["number_of_deferrable_loads"]):
-            p_def_k = get_val(self.vars["p_deferrable"][k])
+            p_def_k = (
+                discrete_dispatch[k]
+                if k in discrete_dispatch
+                else get_val(self.vars["p_deferrable"][k])
+            )
             opt_tp[f"P_deferrable{k}"] = p_def_k
             p_def_sum += p_def_k
 
@@ -9338,6 +9384,12 @@ class Optimization:
         soc_floor: list | None = None,
     ) -> pd.DataFrame:
         _build_start_perf = time.perf_counter() if stage_times is not None else 0.0
+        discrete_levels = utils.thermal_discrete_power_levels(
+            self.optim_conf, min_power_of_deferrable_loads
+        )
+        if discrete_levels != getattr(self, "_discrete_levels", {}):
+            self.prob = None
+        self._discrete_levels = discrete_levels
         # Opt-in coordinator backend (emhass.coordinator): the devices are planned as separate
         # participants. None means it cannot plan this configuration, so cvxpy runs below.
         backend = self.optim_conf.get("optimization_backend", "cvxpy")
@@ -10948,7 +11000,9 @@ class Optimization:
             try:
                 # Relax Configuration: Disable Binary Logic
                 n_def = self.optim_conf["number_of_deferrable_loads"]
-                self.optim_conf["treat_deferrable_load_as_semi_cont"] = [False] * n_def
+                self.optim_conf["treat_deferrable_load_as_semi_cont"] = [
+                    k in self._discrete_levels and original_semi_cont[k] for k in range(n_def)
+                ]
                 self.optim_conf["set_deferrable_load_single_constant"] = [False] * n_def
 
                 # Re-build Constraints (Clean Slate)
@@ -11023,7 +11077,12 @@ class Optimization:
                         relaxed_ok = True
                     if relaxed_ok:
                         self.logger.info("Relaxed optimization successful!")
-                        if any(self.optim_conf.get("heat_topology_minimum_on_loads", [])):
+                        if any(
+                            enabled and k not in self._discrete_levels
+                            for k, enabled in enumerate(
+                                self.optim_conf.get("heat_topology_minimum_on_loads", [])
+                            )
+                        ):
                             self.logger.warning(
                                 "Relaxed optimization does not guarantee heat topology "
                                 "minimum ON durations or minimum power; do not treat "
@@ -11088,12 +11147,34 @@ class Optimization:
         self.solved_value = solved_prob.value
 
         # Helper: Ensure we return "Optimal" for tests if it was "Optimal (Relaxed)" or "Optimal_Inaccurate"
-        if solved_prob.value is None or solved_prob.status not in [
+        usable_plan = solved_prob.value is not None and solved_prob.status in (
             cp.OPTIMAL,
             cp.OPTIMAL_INACCURATE,
             "Optimal (Relaxed)",
             "Optimal (Incumbent)",
-        ]:
+        )
+        discrete_dispatch = {}
+        if usable_plan:
+            for k, states in self._discrete_states.items():
+                electrical = self.vars["p_deferrable"][k].value
+                state = states.value
+                rounded = np.rint(state) if state is not None else None
+                if (
+                    rounded is not None
+                    and np.all(np.abs(state - rounded) <= 1e-5)
+                    and np.all((rounded >= 0) & (rounded <= 1))
+                    and np.all(rounded[1:] <= rounded[:-1])
+                    and electrical is not None
+                ):
+                    exact = np.asarray(self._discrete_levels[k])[rounded.sum(axis=0).astype(int)]
+                    if np.all(np.abs(electrical - exact) <= 1e-3):
+                        discrete_dispatch[k] = exact
+                        continue
+                self.logger.warning("Load %d: solver did not return valid discrete dispatch", k)
+                self.optim_status = "Invalid Discrete Dispatch"
+                usable_plan = False
+                break
+        if not usable_plan:
             self.logger.warning("Cost function cannot be evaluated or Infeasible/Unbounded")
 
             # Create a DataFrame with the correct index (timestamps)
@@ -11136,7 +11217,12 @@ class Optimization:
             q_inputs=q_inputs,
             transfer_vars=solved_transfer_vars,
             p_pv_plants=p_pv_plants,
+            discrete_dispatch=discrete_dispatch,
         )
+        if discrete_dispatch:
+            results_df.attrs["discrete_power_columns"] = [
+                f"P_deferrable{k}" for k in discrete_dispatch
+            ]
         if fallback_reason:
             _with_backend(results_df, backend, fallback_reason, _remote_columns(self))
         if stage_times is not None:
