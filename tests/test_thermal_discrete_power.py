@@ -1,5 +1,6 @@
 """Discrete heat source validation, dispatch and thermal dynamics."""
 
+from copy import deepcopy
 from unittest.mock import patch
 
 import cvxpy as cp
@@ -156,6 +157,34 @@ def test_persisted_topology_and_cache_key(tmp_path):
         for conf in configurations
     }
     assert len(keys) == 3
+
+
+def test_standalone_source_block_levels_and_ceiling_change_cache_key():
+    def key(config):
+        return OptimizationCache._compute_cache_key(
+            config, {}, "cost", {"optimization_time_step": pd.Timedelta(minutes=30)}
+        )
+
+    conf = {
+        "number_of_deferrable_loads": 1,
+        "nominal_power_of_deferrable_loads": [1130],
+        "def_load_config": [
+            {
+                "thermal_source": {"max_thermal_power": 6800},
+                "thermal_battery": {"start_temperature": 20.2},
+            }
+        ],
+    }
+    enabled = deepcopy(conf)
+    enabled["def_load_config"][0]["thermal_source"]["allowed_power_levels"] = ELGA
+    two_levels = deepcopy(enabled)
+    two_levels["def_load_config"][0]["thermal_source"]["allowed_power_levels"] = [0, 1130]
+    capped = deepcopy(enabled)
+    capped["def_load_config"][0]["thermal_source"]["max_thermal_power"] = 4000
+    warmer = deepcopy(capped)
+    warmer["def_load_config"][0]["thermal_battery"]["start_temperature"] = 20.7
+    assert len({key(config) for config in (conf, enabled, two_levels, capped)}) == 4
+    assert key(capped) == key(warmer)
 
 
 def test_shared_tank_capped_heat_weather_lag_and_initial_state():

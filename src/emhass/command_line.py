@@ -484,6 +484,13 @@ class OptimizationCache:
                 # Exclude runtime parameters (start_temperature, desired_temperatures) from hash
                 thermal_hash = config_hash(cfg["thermal_battery"], thermal_runtime_keys)
                 load_type = f"thermal_battery:{thermal_hash}"
+                source_cfg = cfg.get("thermal_source") or {}
+                if "allowed_power_levels" in source_cfg or (
+                    source_cfg and "allowed_power_levels" in cfg["thermal_battery"]
+                ):
+                    # A separate source block can supply both levels and the heat ceiling.
+                    source_hash = config_hash(source_cfg, thermal_runtime_keys)
+                    load_type += f":thermal_source:{source_hash}"
             elif "thermal_source" in cfg:
                 # Shared-tank source block (compiled from heat_topology). Its fields
                 # (COP parameters, max_supply_temperature, ...) are baked into the
