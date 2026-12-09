@@ -115,6 +115,11 @@ def payload(n, thermal_cap, electrical_cap, production_model=None):
 def scenarios(thermal_cap, electrical_cap, production_model):
     base = payload(288, thermal_cap, electrical_cap, production_model)
     yield "normal-288", DAY, base
+    mild = deepcopy(base)
+    mild["outdoor_temperature_forecast"] = [
+        temperature + 3 for temperature in mild["outdoor_temperature_forecast"]
+    ]
+    yield "thermal-ceiling-288", DAY, mild
     yield "extended-480", DAY, payload(480, thermal_cap, electrical_cap, production_model)
     for name, changes in (
         ("nearly-empty", {"soc_init": [0.055, 0.075], "soc_final": [0.055, 0.075]}),
@@ -167,6 +172,8 @@ def scenarios(thermal_cap, electrical_cap, production_model):
 
 
 def measure(answer, duration, code, name, body):
+    from emhass.utils import resolve_thermal_battery_cop
+
     plan = answer.get("plan") or []
     row = {
         "case": name,
@@ -213,6 +220,12 @@ def measure(answer, duration, code, name, body):
     b0, b1 = series("P_batt_0"), series("P_batt_1")
     heat = series("P_deferrable4")
     on = [power > 0.01 for power in heat]
+    source = body["heat_topology"]["sources"][0]
+    cops = resolve_thermal_battery_cop(source, body["outdoor_temperature_forecast"])
+    uncapped_heat = [float(power * cop) for power, cop in zip(heat, cops, strict=True)]
+    cap = source.get("max_thermal_power", float("inf"))
+    delivered = [min(thermal_power, cap) for thermal_power in uncapped_heat]
+    temp = series("predicted_temp_heater4")
     row.update(
         solver_times=answer.get("stage_times", (answer.get("summary") or {}).get("stage_times")),
         columns=list(plan[0]),
@@ -227,8 +240,17 @@ def measure(answer, duration, code, name, body):
             [min(series(f"SOC_opt_{i}")), max(series(f"SOC_opt_{i}"))] for i in range(2)
         ],
         heat_starts=starts(heat),
+        heat_new_startups=len(starts(heat)) - int(on[0] and body["def_current_state"][4]),
         heat_on=sum(on),
         heat_min_w=min((v for v in heat if v > 0.01), default=0),
+        heat_electrical_kwh=energy(heat),
+        heat_delivered_kwh=energy(delivered),
+        heat_at_thermal_ceiling_steps=sum(abs(power - cap) <= 0.01 for power in delivered),
+        heat_capped_steps=sum(power > cap + 0.01 for power in uncapped_heat),
+        heat_power_transitions=sum(abs(a - b) > 0.01 for a, b in zip(heat, heat[1:])),
+        indoor_c=[min(temp), max(temp)],
+        battery_charge_kwh=[energy([-min(w, 0) for w in battery]) for battery in (b0, b1)],
+        battery_discharge_kwh=[energy([max(w, 0) for w in battery]) for battery in (b0, b1)],
         heat_short_starts=[
             i for i in starts(heat) if i > 0 and (i + 4 > len(heat) or not all(on[i : i + 4]))
         ],
@@ -297,6 +319,7 @@ def main():
     parser.add_argument("--ems-repo", type=Path)
     parser.add_argument("--ems-ref", default="origin/main")
     parser.add_argument("--solver-timeout", type=int, default=20)
+    parser.add_argument("--allowed-power-levels", nargs="+", type=float)
     parser.add_argument("--disable-extensions", action="store_true")
     args = parser.parse_args()
     production_model = None
@@ -330,6 +353,10 @@ def main():
                 if args.case and name not in args.case:
                     continue
                 body["lp_solver_timeout"] = args.solver_timeout
+                if args.allowed_power_levels is not None:
+                    body["heat_topology"]["sources"][0]["allowed_power_levels"] = (
+                        args.allowed_power_levels
+                    )
                 if args.disable_extensions:
                     body["set_battery_fleet_exclusive_direction"] = False
                     for source in body["heat_topology"]["sources"]:
